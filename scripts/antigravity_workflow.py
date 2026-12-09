@@ -37,6 +37,16 @@ _MONTH_NAMES: Final[tuple[str, ...]] = (
     "december",
 )
 _REQUIRED_TAGS: Final[frozenset[str]] = frozenset({"datagrunt-studio", "release-notes"})
+_DEFAULT_MODELS: Final[tuple[str, ...]] = ("gemini-4-hydrogen", "gemini-4-neon")
+_DIFF_EXCLUDES: Final[tuple[str, ...]] = (":!*_templ.go", ":!internal/ui/static/app.css")
+_RETRYABLE_ERROR_MARKERS: Final[tuple[str, ...]] = (
+    "429",
+    "resource_exhausted",
+    "quota exceeded",
+    "503",
+    "unavailable",
+    "high demand",
+)
 _SHORT_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{7,40}$")
 _GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/@~^][A-Za-z0-9._/@~^-]*$")
 _GIT_TIMEOUT_SECONDS: Final[float] = 30.0
@@ -500,27 +510,35 @@ def build_system_instructions(
     )
 
 
-async def run_agent(short_sha: str, commit_log: str, file_stat: str, git_diff: str, repo_dir: Path) -> None:
-    """Run the Antigravity SDK Agent to publish Studio release notes to datagrunt-site."""
+def resolve_model_chain(raw_env: str | None = None) -> tuple[str, ...]:
+    """Return ordered Antigravity models (primary gemini-4-hydrogen, fallback gemini-4-neon)."""
+    source = raw_env if raw_env is not None else os.getenv("ANTIGRAVITY_MODELS", "")
+    parsed = tuple(part.strip() for part in source.split(",") if part.strip())
+    return parsed or _DEFAULT_MODELS
+
+
+def is_retryable_model_error(exc: BaseException) -> bool:
+    """Return True when an agent error reflects model quota (429) or capacity (503)."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _RETRYABLE_ERROR_MARKERS)
+
+
+async def _chat_with_model(
+    model_name: str,
+    *,
+    system_instructions: str,
+    prompt: str,
+    app_data_dir: str,
+    save_dir: str,
+    use_vertex: bool,
+    gcp_project: str | None,
+    gcp_location: str,
+) -> str:
     from google.antigravity import Agent, LocalAgentConfig
     from google.antigravity.hooks import policy
 
-    save_dir = str(repo_dir / ".antigravity_sessions")
-    app_data_dir = str(repo_dir / ".antigravity_brain")
-    site_dir = Path(os.environ.get("DATAGRUNT_SITE_DIR", repo_dir.parent / "datagrunt-site")).resolve()
-
-    os.makedirs(save_dir, exist_ok=True)
-    os.makedirs(app_data_dir, exist_ok=True)
-
-    now = datetime.now().astimezone()
-    system_instructions = build_system_instructions(short_sha=short_sha, repo_dir=repo_dir, site_dir=site_dir, now=now)
-
-    use_vertex = os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
-    gcp_project = os.getenv("GCP_PROJECT")
-    gcp_location = os.getenv("GCP_LOCATION", "us-central1")
-
     config_kwargs: dict[str, object] = {
-        "model": "gemini-4-hydrogen",
+        "model": model_name,
         "system_instructions": system_instructions,
         "app_data_dir": app_data_dir,
         "save_dir": save_dir,
@@ -534,6 +552,40 @@ async def run_agent(short_sha: str, commit_log: str, file_stat: str, git_diff: s
             config_kwargs["location"] = gcp_location
 
     config = LocalAgentConfig(**config_kwargs)
+    async with Agent(config) as agent:
+        response = await agent.chat(prompt)
+        async for token in response:
+            print(token, end="", flush=True)
+        print()
+        return str(agent.conversation_id)
+
+
+async def run_agent(
+    short_sha: str,
+    commit_log: str,
+    file_stat: str,
+    git_diff: str,
+    repo_dir: Path,
+    *,
+    models: Sequence[str] | None = None,
+) -> str:
+    """Run the Antigravity SDK Agent to publish Studio release notes, falling back across models on 429/503."""
+    save_dir = str(repo_dir / ".antigravity_sessions")
+    app_data_dir = str(repo_dir / ".antigravity_brain")
+    site_dir = Path(os.environ.get("DATAGRUNT_SITE_DIR", repo_dir.parent / "datagrunt-site")).resolve()
+
+    os.makedirs(save_dir, exist_ok=True)
+    os.makedirs(app_data_dir, exist_ok=True)
+
+    now = datetime.now().astimezone()
+    system_instructions = build_system_instructions(short_sha=short_sha, repo_dir=repo_dir, site_dir=site_dir, now=now)
+
+    use_vertex = os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
+    gcp_project = os.getenv("GCP_PROJECT")
+    gcp_location = os.getenv("GCP_LOCATION", "us-central1")
+    model_chain = tuple(models) if models is not None else resolve_model_chain()
+    if not model_chain:
+        raise ValueError("Model fallback chain cannot be empty")
 
     prompt = f"""
 Please write Datagrunt Studio release notes for the merge to main at commit {short_sha}.
@@ -551,18 +603,45 @@ Please write Datagrunt Studio release notes for the merge to main at commit {sho
     content_dir = site_dir / "content"
     before_snapshot = _snapshot_markdown_files(content_dir)
 
-    print("[*] Starting Antigravity Agent for Datagrunt Studio...")
-    async with Agent(config) as agent:
-        response = await agent.chat(prompt)
-        async for token in response:
-            print(token, end="", flush=True)
-        print()
+    used_model = model_chain[0]
+    last_exc: Exception | None = None
+    for idx, model_name in enumerate(model_chain):
+        print(f"[*] Starting Antigravity Agent for Datagrunt Studio (model={model_name})...")
+        try:
+            conversation_id = await _chat_with_model(
+                model_name,
+                system_instructions=system_instructions,
+                prompt=prompt,
+                app_data_dir=app_data_dir,
+                save_dir=save_dir,
+                use_vertex=use_vertex,
+                gcp_project=gcp_project,
+                gcp_location=gcp_location,
+            )
+            session_file = repo_dir / ".antigravity_latest_session"
+            session_file.write_text(conversation_id, encoding="utf-8")
+            used_model = model_name
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            has_next = idx + 1 < len(model_chain)
+            if has_next and is_retryable_model_error(exc):
+                next_model = model_chain[idx + 1]
+                print(
+                    f"[!] Model {model_name} hit quota/capacity limit; falling back to {next_model}.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            raise
 
-        session_file = repo_dir / ".antigravity_latest_session"
-        session_file.write_text(agent.conversation_id, encoding="utf-8")
+    if last_exc is not None:
+        raise last_exc
 
     if content_dir.is_dir():
         validate_site_changes(site_dir=site_dir, short_sha=short_sha, before_snapshot=before_snapshot)
+    return used_model
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -599,13 +678,15 @@ def main(argv: list[str] | None = None) -> int:
 
     code_log, commit_log, _ = run_command(["git", "log", f"{pre_merge_commit}..HEAD", "--oneline"], cwd=repo_dir)
     code_stat, file_stat, _ = run_command(["git", "diff", "--stat", pre_merge_commit, "HEAD"], cwd=repo_dir)
-    code_diff, git_diff, _ = run_command(["git", "diff", pre_merge_commit, "HEAD"], cwd=repo_dir)
+    code_diff, git_diff, _ = run_command(
+        ["git", "diff", pre_merge_commit, "HEAD", "--", ".", *_DIFF_EXCLUDES], cwd=repo_dir
+    )
 
     if code_log != 0 or code_diff != 0 or not commit_log:
         print(f"[!] Falling back to latest commit diff (HEAD~1..HEAD) from {pre_merge_commit}")
         _, commit_log, _ = run_command(["git", "log", "-n", "1", "--oneline"], cwd=repo_dir)
         _, file_stat, _ = run_command(["git", "diff", "--stat", "HEAD~1", "HEAD"], cwd=repo_dir)
-        _, git_diff, _ = run_command(["git", "diff", "HEAD~1", "HEAD"], cwd=repo_dir)
+        _, git_diff, _ = run_command(["git", "diff", "HEAD~1", "HEAD", "--", ".", *_DIFF_EXCLUDES], cwd=repo_dir)
 
     print(f"[*] Commits:\n{commit_log}\n")
     print(f"[*] File stats:\n{file_stat}\n")

@@ -138,3 +138,33 @@ def test_verify_site_deploy_resolves_and_probes_loopback(tmp_path: Path) -> None
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_model_chain_and_fallback_from_hydrogen_to_neon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    assert wf.resolve_model_chain("") == ("gemini-4-hydrogen", "gemini-4-neon")
+    assert wf.resolve_model_chain("gemini-4-hydrogen, gemini-4-neon") == ("gemini-4-hydrogen", "gemini-4-neon")
+    assert wf.is_retryable_model_error(RuntimeError("Error 429 RESOURCE_EXHAUSTED"))
+    assert wf.is_retryable_model_error(RuntimeError("Error 503 UNAVAILABLE high demand"))
+    assert not wf.is_retryable_model_error(RuntimeError("Error 400 Invalid argument"))
+
+    repo_dir = tmp_path / "datagrunt-studio"
+    repo_dir.mkdir()
+    site_dir = tmp_path / "datagrunt-site"
+    monkeypatch.setenv("DATAGRUNT_SITE_DIR", str(site_dir))
+
+    attempted: list[str] = []
+
+    async def fake_chat(model_name: str, **_kwargs) -> str:
+        attempted.append(model_name)
+        if model_name == "gemini-4-hydrogen":
+            raise RuntimeError("Error 429: Quota exceeded, Status: RESOURCE_EXHAUSTED")
+        return "conv-neon-123"
+
+    monkeypatch.setattr(wf, "_chat_with_model", fake_chat)
+
+    used = asyncio.run(wf.run_agent("bd5fece", "bd5fece feat", "1 file", "diff", repo_dir))
+    assert attempted == ["gemini-4-hydrogen", "gemini-4-neon"]
+    assert used == "gemini-4-neon"
+    assert (repo_dir / ".antigravity_latest_session").read_text(encoding="utf-8") == "conv-neon-123"
