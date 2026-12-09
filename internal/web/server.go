@@ -1,0 +1,182 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/a-h/templ"
+	"github.com/pmgraham/datagrunt-studio/internal/config"
+	"github.com/pmgraham/datagrunt-studio/internal/security"
+	"github.com/pmgraham/datagrunt-studio/internal/sqlgen"
+	"github.com/pmgraham/datagrunt-studio/internal/ui"
+	"github.com/pmgraham/datagrunt-studio/internal/worker"
+)
+
+const defaultPageSize = 50
+
+// Server wires HTTP routes, security middleware, and the managed Python worker client.
+type Server struct {
+	cfg     config.Config
+	worker  worker.Client
+	logger  *slog.Logger
+	handler http.Handler
+}
+
+// NewServer constructs a fully wired Datagrunt Studio HTTP server.
+func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Server {
+	s := &Server{
+		cfg:    cfg,
+		worker: client,
+		logger: logger,
+	}
+
+	mux := http.NewServeMux()
+	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(ui.StaticFS())))
+	mux.Handle("GET /static/{path...}", staticHandler)
+
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /{$}", s.handleHome)
+	mux.HandleFunc("POST /session/reset", s.handleSessionReset)
+	mux.HandleFunc("GET /workbench/tab", s.handleWorkbenchTab)
+
+	mux.HandleFunc("GET /datasets/import-reset", s.handleImportReset)
+	mux.HandleFunc("POST /datasets/stage", s.handleStageFiles)
+	mux.HandleFunc("POST /datasets/staged/{id}/preview", s.handlePreviewStaged)
+	mux.HandleFunc("POST /datasets/confirm", s.handleConfirmImport)
+	mux.HandleFunc("GET /datasets/{id}/select", s.handleSelectDataset)
+	mux.HandleFunc("DELETE /datasets/{id}", s.handleDeleteDataset)
+	mux.HandleFunc("POST /datasets/{id}/cast", s.handleCastColumn)
+
+	mux.HandleFunc("POST /query/run", s.handleRunQuery)
+	mux.HandleFunc("POST /query/clean", s.handleRunClean)
+	mux.HandleFunc("POST /query/join", s.handleRunJoin)
+	mux.HandleFunc("POST /query/page", s.handlePageQuery)
+	mux.HandleFunc("POST /export", s.handleExport)
+
+	limiter := security.NewRateLimiter(30, 80)
+	s.handler = security.HeadersMiddleware(
+		limiter.Middleware(
+			security.CSRFMiddleware(mux),
+		),
+	)
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
+}
+
+func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, comps ...templ.Component) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	for _, c := range comps {
+		if err := c.Render(r.Context(), w); err != nil {
+			s.logger.Error("template render failed", "err", err)
+			return
+		}
+	}
+}
+
+func (s *Server) setToastTrigger(w http.ResponseWriter, message, level string, extra map[string]any) {
+	payload := map[string]any{
+		"studio:toast": map[string]string{
+			"message": message,
+			"level":   level,
+		},
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	if raw, err := json.Marshal(payload); err == nil {
+		w.Header().Set("HX-Trigger", string(raw))
+	}
+}
+
+func safeErrorMessage(err error, fallback string) string {
+	var apiErr *worker.APIError
+	if errors.As(err, &apiErr) && strings.TrimSpace(apiErr.Detail) != "" {
+		return apiErr.Detail
+	}
+	return fallback
+}
+
+func (s *Server) buildPageVM(ctx context.Context) (ui.PageVM, error) {
+	qCtx, cancel := context.WithTimeout(ctx, s.cfg.QueryTimeout)
+	defer cancel()
+
+	health, _ := s.worker.Health(qCtx)
+	datasets, err := s.worker.ListDatasets(qCtx)
+	if err != nil {
+		return ui.PageVM{}, err
+	}
+
+	vm := ui.PageVM{
+		DatagruntVersion: health.DatagruntVersion,
+		Datasets:         datasets,
+		Workbench: ui.WorkbenchVM{
+			ActiveTab: "sql",
+			Datasets:  datasets,
+			CastTypes: sqlgen.ValidCastTypes,
+		},
+		Results: ui.ResultsVM{
+			Limit:      defaultPageSize,
+			ExportName: "query_export",
+		},
+	}
+
+	if len(datasets) > 0 {
+		first := datasets[0]
+		vm.ActiveDatasetID = first.ID
+		sql := "SELECT *\nFROM " + sqlgen.QuoteIdent(first.ShortTable)
+		vm.Workbench.SQL = sql
+		vm.Workbench.CleanTable = first.ShortTable
+		vm.Workbench.JoinLeft = first.ShortTable
+		if len(datasets) > 1 {
+			vm.Workbench.JoinRight = datasets[1].ShortTable
+		} else {
+			vm.Workbench.JoinRight = first.ShortTable
+		}
+		if page, pageErr := s.worker.PageQuery(qCtx, worker.PageRequest{
+			SQL:           sql,
+			Offset:        0,
+			Limit:         defaultPageSize,
+			SortDirection: "asc",
+		}); pageErr == nil {
+			vm.Results = ui.ResultsVM{
+				SQL:           sql,
+				Columns:       page.Columns,
+				ColumnTypes:   page.ColumnTypes,
+				Rows:          page.Rows,
+				Total:         page.Total,
+				Offset:        page.Offset,
+				Limit:         page.Limit,
+				DurationMS:    page.DurationMS,
+				HasResultSet:  true,
+				ExportName:    strings.TrimSuffix(first.Name, ".csv"),
+				SortDirection: "asc",
+			}
+		}
+	}
+	return vm, nil
+}
+
+func toDatasetRefs(datasets []worker.Dataset) []sqlgen.DatasetRef {
+	refs := make([]sqlgen.DatasetRef, 0, len(datasets))
+	for _, ds := range datasets {
+		sheet := ""
+		if ds.Sheet != nil {
+			sheet = *ds.Sheet
+		}
+		refs = append(refs, sqlgen.DatasetRef{
+			Name:       ds.Name,
+			SourceType: ds.SourceType,
+			ShortTable: ds.ShortTable,
+			Sheet:      sheet,
+		})
+	}
+	return refs
+}

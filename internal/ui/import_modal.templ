@@ -1,0 +1,188 @@
+package ui
+
+import (
+	"fmt"
+	"github.com/pmgraham/datagrunt-studio/internal/worker"
+)
+
+templ ImportDropzone(errMsg string) {
+	<div class="space-y-3">
+		if errMsg != "" {
+			<div role="alert" class="p-3 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-danger">
+				{ errMsg }
+			</div>
+		}
+		<form
+			hx-post="/datasets/stage"
+			hx-encoding="multipart/form-data"
+			hx-target="#import-dialog-body"
+			hx-swap="innerHTML"
+			hx-indicator="#stage-spinner"
+		>
+			<label
+				data-dropzone
+				class="flex flex-col items-center justify-center gap-2 p-10 rounded-xl border-2 border-dashed border-strong bg-elevated/40 hover:bg-surface-hover cursor-pointer transition-colors"
+			>
+				<svg viewBox="0 0 24 24" fill="none" class="w-8 h-8 text-accent" aria-hidden="true">
+					<path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 17v1.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+				</svg>
+				<span class="text-sm font-medium text-ink">Drop CSV, TSV, Excel, or Parquet files here</span>
+				<span class="text-xs text-ink-secondary">or click to browse · max 100 MiB per file</span>
+				<input
+					type="file"
+					name="files"
+					multiple
+					accept=".csv,.tsv,.xlsx,.xls,.parquet"
+					hx-post="/datasets/stage"
+					hx-trigger="change"
+					hx-encoding="multipart/form-data"
+					hx-include="closest form"
+					hx-target="#import-dialog-body"
+					hx-swap="innerHTML"
+					hx-indicator="#stage-spinner"
+					class="sr-only-clip"
+				/>
+			</label>
+			<div class="mt-2 flex items-center justify-between text-xs text-ink-muted">
+				<span id="stage-spinner" class="htmx-indicator text-accent font-medium">Analyzing file schema with Datagrunt…</span>
+			</div>
+		</form>
+	</div>
+}
+
+templ ImportStagedPreview(files []worker.StagedFile) {
+	<form
+		hx-post="/datasets/confirm"
+		hx-target="#results-pane"
+		hx-swap="innerHTML"
+		class="space-y-4"
+	>
+		for i, f := range files {
+			<div class="rounded-lg border border-strong bg-elevated/30 overflow-hidden">
+				<input type="hidden" name="staged_id" value={ f.StagedID }/>
+				<input type="hidden" name="filename" value={ f.Filename }/>
+				<div class="px-3.5 py-2.5 border-b border-subtle bg-elevated flex flex-wrap items-center justify-between gap-2">
+					<div class="flex items-center gap-2">
+						<span class="px-1.5 py-0.5 rounded text-[10px] font-bold font-mono-code bg-panel border border-subtle text-accent">
+							{ SourceBadge(f.SourceType) }
+						</span>
+						<span class="text-xs font-semibold text-ink font-mono-code">{ f.Filename }</span>
+					</div>
+					<div class="flex flex-wrap items-center gap-3 text-xs">
+						if f.SourceType != "parquet" {
+							<label class="inline-flex items-center gap-1 text-ink-secondary">
+								Skip rows:
+								<input
+									type="number"
+									name={ fmt.Sprintf("skip_rows_%d", i) }
+									value="0"
+									min="0"
+									max="500"
+									hx-post={ "/datasets/staged/" + f.StagedID + "/preview" }
+									hx-trigger="change"
+									hx-vals={ fmt.Sprintf(`{"idx": %d}`, i) }
+									hx-include="closest div.rounded-lg"
+									hx-target={ fmt.Sprintf("#staged-table-%d", i) }
+									hx-swap="innerHTML"
+									class="w-16 rounded border border-strong bg-canvas px-1.5 py-0.5 text-xs font-mono-code text-ink"
+								/>
+							</label>
+							<label class="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+								<input
+									type="checkbox"
+									name={ fmt.Sprintf("has_header_%d", i) }
+									value="true"
+									checked
+									hx-post={ "/datasets/staged/" + f.StagedID + "/preview" }
+									hx-trigger="change"
+									hx-vals={ fmt.Sprintf(`{"idx": %d}`, i) }
+									hx-include="closest div.rounded-lg"
+									hx-target={ fmt.Sprintf("#staged-table-%d", i) }
+									hx-swap="innerHTML"
+								/>
+								Header row
+							</label>
+						}
+						<label class="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+							<input type="checkbox" name={ fmt.Sprintf("normalize_%d", i) } value="true" checked/>
+							Normalize columns
+						</label>
+						<label class="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
+							<input type="checkbox" name={ fmt.Sprintf("force_text_%d", i) } value="true" checked?={ f.SourceType != "parquet" }/>
+							Load as text
+						</label>
+					</div>
+				</div>
+
+				if len(f.Sheets) > 0 {
+					<div class="px-3.5 py-2 border-b border-subtle flex flex-wrap items-center gap-3 text-xs">
+						<span class="text-ink-secondary font-medium">Sheets:</span>
+						for sIdx, sh := range f.Sheets {
+							<label class="inline-flex items-center gap-1.5 text-ink cursor-pointer">
+								<input
+									type="checkbox"
+									name={ fmt.Sprintf("sheets_%d", i) }
+									value={ sh }
+									checked?={ sIdx == 0 }
+								/>
+								<span class="font-mono-code">{ sh }</span>
+							</label>
+						}
+					</div>
+				}
+
+				<div id={ fmt.Sprintf("staged-table-%d", i) } class="max-h-52 overflow-auto studio-scroll">
+					@StagedPreviewTable(f.Columns, f.Rows)
+				</div>
+			</div>
+		}
+
+		<div class="flex items-center justify-between pt-2 border-t border-subtle">
+			<button
+				type="button"
+				hx-get="/datasets/import-reset"
+				hx-target="#import-dialog-body"
+				hx-swap="innerHTML"
+				class="px-3 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+			>
+				← Choose different files
+			</button>
+			<div class="flex items-center gap-2">
+				<button
+					type="button"
+					data-action="close-import"
+					class="px-3 py-1.5 rounded-md text-xs font-medium text-ink-secondary hover:text-ink cursor-pointer"
+				>
+					Cancel
+				</button>
+				<button
+					type="submit"
+					class="px-4 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover cursor-pointer"
+				>
+					Import into DuckDB
+				</button>
+			</div>
+		</div>
+	</form>
+}
+
+templ StagedPreviewTable(columns []string, rows [][]string) {
+	<table class="studio-table text-xs">
+		<thead>
+			<tr>
+				for _, col := range columns {
+					<th scope="col" class="font-mono-code text-[11px]">{ col }</th>
+				}
+			</tr>
+		</thead>
+		<tbody>
+			for _, row := range rows {
+				<tr>
+					for _, cell := range row {
+						<td class="font-mono-code text-[11px] text-ink">{ cell }</td>
+					}
+				</tr>
+			}
+		</tbody>
+	</table>
+}

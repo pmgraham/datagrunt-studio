@@ -1,53 +1,13 @@
 services:
-  backend:
-    build: ./backend
-    restart: unless-stopped
-    environment:
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      # Vertex AI fallback (used when GEMINI_API_KEY is unset): gcloud is not
-      # in the image, so pass the project/location through from .env — else
-      # pdf_service._detect_gcp_project() falls back to the "my-project"
-      # placeholder and Vertex calls 403.
-      GCP_PROJECT: ${GCP_PROJECT:-}
-      GCP_LOCATION: ${GCP_LOCATION:-}
-      # ADC is staged by scripts/stage_adc.sh (run via `make up`). When no
-      # credentials are staged the backend degrades to a friendly hint.
-      GOOGLE_APPLICATION_CREDENTIALS: /secrets/adc.json
-      # Ollama runs on the HOST; inside the container localhost is the
-      # container itself, so default to the host gateway (mapped below so
-      # the default also works on Linux, not just Docker Desktop).
-      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
-      # Both are comma-separated lists, which .env.example's own rules forbid
-      # (see the WARNING at its top) -- export them in the shell environment
-      # rather than setting them in .env, and Compose's ${VAR:-} picks them
-      # up from there.
-      STUDIO_GCS_ALLOWED_BUCKETS: ${STUDIO_GCS_ALLOWED_BUCKETS:-}
-      STUDIO_GCS_ALLOWED_PROJECTS: ${STUDIO_GCS_ALLOWED_PROJECTS:-}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - studio-data:/data
-      - ./.container-secrets/mount:/secrets:ro
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
-
-  frontend:
+  studio:
     build: .
     restart: unless-stopped
-    environment:
-      BACKEND_URL: http://backend:8000
     ports:
-      # Loopback only: the frontend proxies unauthenticated to the backend,
-      # which assumes a single trusted local user (SECURITY.md). Publishing on
-      # 0.0.0.0 would hand that API to the whole network.
+      # Loopback only: Datagrunt Studio is a single-user local workbench.
+      # The managed Python worker stays internal on container loopback.
       - "127.0.0.1:3000:3000"
-    depends_on:
-      backend:
-        condition: service_healthy
+    volumes:
+      - studio-data:/data
 
 volumes:
   studio-data:

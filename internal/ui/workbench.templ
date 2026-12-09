@@ -1,0 +1,297 @@
+package ui
+
+import "github.com/pmgraham/datagrunt-studio/internal/worker"
+
+templ WorkbenchPanel(vm WorkbenchVM) {
+	<div id="workbench-inner" class="flex flex-col">
+		<div class="px-3.5 pt-2 border-b border-subtle flex items-center justify-between gap-3 bg-elevated/40">
+			<nav class="flex items-center gap-1" aria-label="Workbench modes">
+				@workbenchTab("sql", "SQL", vm.ActiveTab, vm.SQL)
+				@workbenchTab("clean", "Clean", vm.ActiveTab, vm.SQL)
+				@workbenchTab("join", "Join", vm.ActiveTab, vm.SQL)
+				@workbenchTab("python", "Python", vm.ActiveTab, vm.SQL)
+			</nav>
+			<div class="pb-1.5 flex items-center gap-2 text-[11px] text-ink-muted">
+				<span class="htmx-indicator text-accent font-medium" id="query-spinner">Running…</span>
+				if vm.ActiveTab == "sql" {
+					<span class="hidden sm:inline font-mono-code">Ctrl+Space autocomplete · ⌘/Ctrl + Enter run</span>
+				}
+			</div>
+		</div>
+
+		<div class="p-3">
+			switch vm.ActiveTab {
+				case "clean":
+					@cleanTab(vm)
+				case "join":
+					@joinTab(vm)
+				case "python":
+					@pythonTab(vm)
+				default:
+					@sqlTab(vm)
+			}
+		</div>
+	</div>
+}
+
+templ workbenchTab(id, label, active, currentSQL string) {
+	<button
+		type="button"
+		hx-get={ "/workbench/tab?tab=" + id }
+		hx-include="#sql-editor"
+		hx-target="#workbench-pane"
+		hx-swap="innerHTML"
+		class={
+			"px-3 py-1.5 text-xs font-medium rounded-t-md border-b-2 transition-colors cursor-pointer",
+			templ.KV("border-emerald-500 text-ink bg-panel", active == id),
+			templ.KV("border-transparent text-ink-secondary hover:text-ink", active != id),
+		}
+	>
+		{ label }
+	</button>
+}
+
+templ sqlTab(vm WorkbenchVM) {
+	<form
+		hx-post="/query/run"
+		hx-target="#results-pane"
+		hx-swap="innerHTML"
+		hx-indicator="#query-spinner"
+		class="space-y-2.5"
+	>
+		<div class="relative">
+			<textarea
+				id="sql-editor"
+				name="sql"
+				rows="4"
+				spellcheck="false"
+				autocomplete="off"
+				aria-autocomplete="list"
+				aria-controls="sql-autocomplete"
+				placeholder={"SELECT *\nFROM imported.raw_sales_data\nLIMIT 100"}
+				class="w-full rounded-lg border border-strong bg-canvas px-3 py-2.5 text-[13px] leading-relaxed font-mono-code text-ink focus:outline-none focus:border-emerald-500 resize-y select-text"
+			>{ vm.SQL }</textarea>
+			<div
+				id="sql-autocomplete"
+				role="listbox"
+				aria-label="SQL suggestions"
+				hidden
+				class="sql-ac-menu"
+			></div>
+		</div>
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<div class="flex items-center gap-2">
+				<button
+					type="submit"
+					class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+				>
+					<svg viewBox="0 0 16 16" fill="currentColor" class="w-3 h-3" aria-hidden="true">
+						<path d="M4 2.75l9 5.25-9 5.25V2.75z"></path>
+					</svg>
+					Run Query
+				</button>
+				<button
+					type="button"
+					data-action="copy-target"
+					data-target="sql-editor"
+					class="px-2.5 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+				>
+					Copy SQL
+				</button>
+			</div>
+			<div class="flex items-center gap-2">
+				<label for="materialize-as" class="text-[11px] text-ink-secondary">Save as table:</label>
+				<input
+					id="materialize-as"
+					name="materialize_as"
+					type="text"
+					placeholder="transformed.my_table"
+					class="w-44 rounded-md border border-subtle bg-canvas px-2.5 py-1 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500 select-text"
+				/>
+			</div>
+		</div>
+	</form>
+}
+
+templ cleanTab(vm WorkbenchVM) {
+	<form
+		hx-post="/query/clean"
+		hx-target="#results-pane"
+		hx-swap="innerHTML"
+		hx-indicator="#query-spinner"
+		class="space-y-2.5"
+	>
+		<input type="hidden" id="sql-editor" name="sql" value={ vm.SQL }/>
+		<div class="flex flex-wrap items-center gap-2">
+			<label for="clean-table" class="text-xs font-medium text-ink-secondary">Source table</label>
+			<select
+				id="clean-table"
+				name="table"
+				class="rounded-md border border-strong bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink"
+			>
+				for _, ds := range vm.Datasets {
+					<option value={ ds.ShortTable } selected?={ ds.ShortTable == vm.CleanTable }>{ ds.ShortTable }</option>
+				}
+			</select>
+			<button
+				type="button"
+				data-action="add-clean-step"
+				class="px-2.5 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+			>
+				+ Add Step
+			</button>
+			<button
+				type="submit"
+				class="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover cursor-pointer"
+			>
+				Run Clean Pipeline
+			</button>
+		</div>
+
+		<div id="clean-steps-list" class="space-y-1.5 max-h-36 overflow-y-auto studio-scroll">
+			@cleanStepRow(vm.Datasets)
+		</div>
+
+		<template id="clean-step-template">
+			@cleanStepRow(vm.Datasets)
+		</template>
+	</form>
+}
+
+templ cleanStepRow(datasets []worker.Dataset) {
+	<div data-clean-step class="flex flex-wrap items-center gap-1.5 p-2 rounded-md bg-elevated/60 border border-subtle">
+		<select name="op" class="rounded border border-strong bg-canvas px-2 py-1 text-xs text-ink">
+			<option value="drop_null">Drop nulls / blanks</option>
+			<option value="fill_null">Fill nulls</option>
+			<option value="trim">Trim whitespace</option>
+			<option value="rename">Rename column</option>
+			<option value="cast">Cast type</option>
+			<option value="deduplicate">Deduplicate rows</option>
+		</select>
+		<input
+			type="text"
+			name="column"
+			placeholder="column name"
+			list="all-columns-list"
+			class="w-36 rounded border border-strong bg-canvas px-2 py-1 text-xs font-mono-code text-ink select-text"
+		/>
+		<input
+			type="text"
+			name="value"
+			placeholder="fill value / new name"
+			class="w-40 rounded border border-strong bg-canvas px-2 py-1 text-xs font-mono-code text-ink select-text"
+		/>
+		<select name="cast_type" class="rounded border border-strong bg-canvas px-2 py-1 text-xs font-mono-code text-ink">
+			<option value="VARCHAR">VARCHAR</option>
+			<option value="INTEGER">INTEGER</option>
+			<option value="BIGINT">BIGINT</option>
+			<option value="DOUBLE">DOUBLE</option>
+			<option value="BOOLEAN">BOOLEAN</option>
+			<option value="DATE">DATE</option>
+			<option value="TIMESTAMP">TIMESTAMP</option>
+		</select>
+		<button
+			type="button"
+			data-action="remove-clean-step"
+			class="ml-auto px-2 py-1 rounded text-xs text-ink-muted hover:text-danger cursor-pointer"
+			aria-label="Remove step"
+		>
+			✕
+		</button>
+		<datalist id="all-columns-list">
+			for _, ds := range datasets {
+				for _, c := range ds.Columns {
+					<option value={ c.Name }></option>
+				}
+			}
+		</datalist>
+	</div>
+}
+
+templ joinTab(vm WorkbenchVM) {
+	<form
+		hx-post="/query/join"
+		hx-target="#results-pane"
+		hx-swap="innerHTML"
+		hx-indicator="#query-spinner"
+		class="space-y-2.5"
+	>
+		<input type="hidden" id="sql-editor" name="sql" value={ vm.SQL }/>
+		<div class="grid grid-cols-1 md:grid-cols-5 gap-2 items-end">
+			<div>
+				<label for="join-left" class="block text-[11px] text-ink-secondary mb-1">Left Table</label>
+				<select id="join-left" name="left_table" class="w-full rounded-md border border-strong bg-canvas px-2 py-1.5 text-xs font-mono-code text-ink">
+					for _, ds := range vm.Datasets {
+						<option value={ ds.ShortTable } selected?={ ds.ShortTable == vm.JoinLeft }>{ ds.ShortTable }</option>
+					}
+				</select>
+			</div>
+			<div>
+				<label for="join-left-key" class="block text-[11px] text-ink-secondary mb-1">Left Key</label>
+				<input id="join-left-key" name="left_key" type="text" placeholder="region_id" class="w-full rounded-md border border-strong bg-canvas px-2 py-1.5 text-xs font-mono-code text-ink select-text"/>
+			</div>
+			<div>
+				<label for="join-type" class="block text-[11px] text-ink-secondary mb-1">Join Type</label>
+				<select id="join-type" name="join_type" class="w-full rounded-md border border-strong bg-canvas px-2 py-1.5 text-xs font-mono-code text-ink">
+					<option value="inner">INNER JOIN</option>
+					<option value="left" selected>LEFT JOIN</option>
+					<option value="right">RIGHT JOIN</option>
+					<option value="outer">FULL OUTER JOIN</option>
+				</select>
+			</div>
+			<div>
+				<label for="join-right" class="block text-[11px] text-ink-secondary mb-1">Right Table</label>
+				<select id="join-right" name="right_table" class="w-full rounded-md border border-strong bg-canvas px-2 py-1.5 text-xs font-mono-code text-ink">
+					for _, ds := range vm.Datasets {
+						<option value={ ds.ShortTable } selected?={ ds.ShortTable == vm.JoinRight }>{ ds.ShortTable }</option>
+					}
+				</select>
+			</div>
+			<div>
+				<label for="join-right-key" class="block text-[11px] text-ink-secondary mb-1">Right Key</label>
+				<input id="join-right-key" name="right_key" type="text" placeholder="region_id" class="w-full rounded-md border border-strong bg-canvas px-2 py-1.5 text-xs font-mono-code text-ink select-text"/>
+			</div>
+		</div>
+		<div class="flex items-center justify-end">
+			<button
+				type="submit"
+				class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover cursor-pointer"
+			>
+				Run Join
+			</button>
+		</div>
+	</form>
+}
+
+templ pythonTab(vm WorkbenchVM) {
+	<div class="space-y-2">
+		<input type="hidden" id="sql-editor" name="sql" value={ vm.SQL }/>
+		<div class="flex items-center justify-between">
+			<span class="text-xs text-ink-secondary">Reproducible Datagrunt + DuckDB Python script</span>
+			<button
+				type="button"
+				data-action="copy-target"
+				data-target="python-code-block"
+				class="px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+			>
+				Copy Python
+			</button>
+		</div>
+		<pre id="python-code-block" class="p-3 rounded-lg border border-strong bg-canvas text-xs font-mono-code text-ink overflow-x-auto max-h-40 studio-scroll select-text"><code>{ vm.PythonCode }</code></pre>
+	</div>
+}
+
+// SQLSyncOOB updates the SQL editor textarea out-of-band when selecting a dataset or running Clean/Join.
+templ SQLSyncOOB(sql string) {
+	<textarea
+		id="sql-editor"
+		name="sql"
+		rows="4"
+		spellcheck="false"
+		autocomplete="off"
+		aria-autocomplete="list"
+		aria-controls="sql-autocomplete"
+		hx-swap-oob="outerHTML"
+		class="w-full rounded-lg border border-strong bg-canvas px-3 py-2.5 text-[13px] leading-relaxed font-mono-code text-ink focus:outline-none focus:border-emerald-500 resize-y select-text"
+	>{ sql }</textarea>
+}

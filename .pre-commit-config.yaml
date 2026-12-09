@@ -3,6 +3,6 @@ repos:
     rev: v0.15.17
     hooks:
       - id: ruff-format
-        files: ^backend/
+        files: ^worker/
       - id: ruff
-        files: ^backend/
+        files: ^worker/

@@ -1,0 +1,162 @@
+package ui
+
+import (
+	"fmt"
+	"github.com/pmgraham/datagrunt-studio/internal/sqlgen"
+	"github.com/pmgraham/datagrunt-studio/internal/worker"
+)
+
+templ DatasetRail(datasets []worker.Dataset, activeID string, oob bool) {
+	<aside
+		id="dataset-rail"
+		if oob {
+			hx-swap-oob="outerHTML"
+		}
+		class="w-72 shrink-0 bg-panel border-r border-subtle flex flex-col overflow-hidden"
+		aria-label="Session datasets"
+	>
+		@templ.JSONScript("sql-schema-data", BuildSchemaCatalog(datasets))
+		<div class="px-3 py-2.5 border-b border-subtle flex items-center justify-between">
+			<span class="text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+				Datasets ({ fmt.Sprintf("%d", len(datasets)) })
+			</span>
+			<button
+				type="button"
+				data-action="open-import"
+				class="text-[11px] font-medium text-accent hover:underline cursor-pointer"
+			>
+				+ Add
+			</button>
+		</div>
+
+		<div class="flex-1 overflow-y-auto studio-scroll p-2 space-y-3 select-text">
+			if len(datasets) == 0 {
+				<div class="p-4 text-center rounded-lg border border-dashed border-strong bg-elevated/50">
+					<p class="text-xs font-medium text-ink">No datasets loaded</p>
+					<p class="text-[11px] text-ink-secondary mt-1">Import CSV, Excel, or Parquet files to start querying.</p>
+				</div>
+			}
+			for _, group := range GroupBySchema(datasets) {
+				<div>
+					<div class="px-2 py-1 flex items-center justify-between">
+						<span class="text-[10px] font-semibold uppercase tracking-widest text-ink-muted font-mono-code">
+							{ group.Name }
+						</span>
+						<span class="text-[10px] text-ink-muted font-mono-code">{ fmt.Sprintf("%d", len(group.Datasets)) }</span>
+					</div>
+					<div class="space-y-1">
+						for _, ds := range group.Datasets {
+							@datasetCard(ds, ds.ID == activeID)
+						}
+					</div>
+				</div>
+			}
+		</div>
+	</aside>
+}
+
+templ datasetCard(ds worker.Dataset, active bool) {
+	<div
+		class={
+			"rounded-lg border transition-colors",
+			templ.KV("bg-accent-soft border-emerald-500/40", active),
+			templ.KV("bg-elevated/40 border-subtle hover:border-strong", !active),
+		}
+	>
+		<div class="px-2.5 py-2 flex items-start justify-between gap-2">
+			<button
+				type="button"
+				hx-get={ "/datasets/" + ds.ID + "/select" }
+				hx-target="#results-pane"
+				hx-swap="innerHTML"
+				class="flex-1 min-w-0 text-left cursor-pointer group"
+			>
+				<div class="flex items-center gap-1.5 min-w-0">
+					<span class="px-1 py-0.5 rounded text-[9px] font-bold font-mono-code bg-elevated border border-subtle text-ink-secondary shrink-0">
+						{ SourceBadge(ds.SourceType) }
+					</span>
+					<span class="text-xs font-medium text-ink truncate group-hover:text-accent">
+						{ ds.Name }
+					</span>
+				</div>
+				<div class="mt-1 flex items-center gap-2 text-[10px] text-ink-muted font-mono-code">
+					<span>{ FormatCount(ds.RowCount) } rows</span>
+					<span>·</span>
+					<span>{ fmt.Sprintf("%d", len(ds.Columns)) } cols</span>
+					if ds.Sheet != nil && *ds.Sheet != "" {
+						<span>·</span>
+						<span class="truncate">{ *ds.Sheet }</span>
+					}
+				</div>
+			</button>
+			<button
+				type="button"
+				hx-delete={ "/datasets/" + ds.ID }
+				hx-target="#dataset-rail"
+				hx-swap="outerHTML"
+				class="p-1 rounded text-ink-muted hover:text-danger hover:bg-surface-hover cursor-pointer shrink-0"
+				aria-label={ "Delete " + ds.Name }
+				title="Drop dataset table"
+			>
+				<svg viewBox="0 0 16 16" fill="none" class="w-3.5 h-3.5" aria-hidden="true">
+					<path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+				</svg>
+			</button>
+		</div>
+
+		<details class="border-t border-subtle/70">
+			<summary class="px-2.5 py-1.5 text-[11px] text-ink-secondary hover:text-ink cursor-pointer flex items-center justify-between list-none">
+				<span class="font-mono-code truncate">{ ds.ShortTable }</span>
+				<span class="text-[10px] text-ink-muted">Columns ▾</span>
+			</summary>
+			<div class="px-2 pb-2 pt-1 space-y-1 bg-panel/60 rounded-b-lg">
+				for _, col := range ds.Columns {
+					<div class="flex items-center justify-between gap-1.5 py-0.5 px-1 rounded hover:bg-surface-hover">
+						<button
+							type="button"
+							data-action="insert-ident"
+							data-ident={ sqlgen.QuoteCol(col.Name) }
+							class="text-[11px] font-mono-code text-ink truncate text-left flex-1 cursor-pointer hover:text-accent"
+							title="Insert column into SQL editor"
+						>
+							{ col.Name }
+						</button>
+						<form
+							hx-post={ "/datasets/" + ds.ID + "/cast" }
+							hx-target="#dataset-rail"
+							hx-swap="outerHTML"
+							class="inline-flex items-center gap-1 shrink-0"
+						>
+							<input type="hidden" name="column" value={ col.Name }/>
+							<input type="hidden" name="lenient" value="true"/>
+							<select
+								name="type"
+								hx-post={ "/datasets/" + ds.ID + "/cast" }
+								hx-trigger="change"
+								hx-include="closest form"
+								hx-target="#dataset-rail"
+								hx-swap="outerHTML"
+								aria-label={ "Cast column " + col.Name }
+								class={ TypePillClass(col.Type) + " border-0 cursor-pointer focus:outline-none" }
+							>
+								for _, t := range sqlgen.ValidCastTypes {
+									<option value={ t } selected?={ t == col.Type }>{ ShortType(t) }</option>
+								}
+							</select>
+						</form>
+					</div>
+				}
+				<div class="pt-1.5 mt-1 border-t border-subtle flex items-center gap-1">
+					<button
+						type="button"
+						data-action="insert-ident"
+						data-ident={ ds.ShortTable }
+						class="text-[10px] font-mono-code text-accent hover:underline cursor-pointer"
+					>
+						+ Insert table name
+					</button>
+				</div>
+			</div>
+		</details>
+	</div>
+}

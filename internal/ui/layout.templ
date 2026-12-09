@@ -1,0 +1,124 @@
+package ui
+
+import "github.com/pmgraham/datagrunt-studio/internal/security"
+
+templ StudioPage(vm PageVM) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>Datagrunt Studio</title>
+			<meta name="color-scheme" content="light dark"/>
+			<script nonce={ security.Nonce(ctx) }>try{var s=localStorage.getItem("color-scheme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s;}catch(e){}</script>
+			<meta name="csrf-token" content={ security.CSRFToken(ctx) }/>
+			<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'/>
+			<link rel="stylesheet" href="/static/app.css"/>
+			<script src="/static/htmx.min.js" defer></script>
+			<script src="/static/app.js" defer></script>
+		</head>
+		<body class="bg-canvas text-ink overflow-hidden select-none">
+			<header class="h-11 px-3.5 bg-panel border-b border-subtle flex items-center justify-between gap-3">
+				<div class="flex items-center gap-2.5 min-w-0">
+					<div class="w-6 h-6 rounded-md bg-accent flex items-center justify-center text-white shrink-0 shadow-xs" aria-hidden="true">
+						<svg viewBox="0 0 20 20" fill="none" class="w-3.5 h-3.5">
+							<rect x="2.5" y="3" width="15" height="3.5" rx="1" fill="currentColor"></rect>
+							<rect x="2.5" y="8.25" width="9.5" height="3.5" rx="1" fill="currentColor" opacity="0.85"></rect>
+							<rect x="2.5" y="13.5" width="13" height="3.5" rx="1" fill="currentColor" opacity="0.65"></rect>
+						</svg>
+					</div>
+					<span class="font-semibold text-sm tracking-tight text-ink truncate">Datagrunt Studio</span>
+					if vm.DatagruntVersion != "" {
+						<span class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono-code bg-elevated text-ink-secondary border border-subtle">
+							v{ vm.DatagruntVersion }
+						</span>
+					}
+				</div>
+				<div class="flex items-center gap-2">
+					<span class="hidden md:inline-flex items-center gap-1.5 text-[11px] text-ink-secondary px-2 py-1 rounded-md bg-elevated border border-subtle">
+						<span class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+						DuckDB + Datagrunt
+					</span>
+					<button
+						type="button"
+						data-action="open-import"
+						class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+					>
+						<svg viewBox="0 0 16 16" fill="none" class="w-3.5 h-3.5" aria-hidden="true">
+							<path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"></path>
+						</svg>
+						Import
+					</button>
+					<button
+						type="button"
+						hx-post="/session/reset"
+						hx-target="#workspace-main"
+						hx-swap="outerHTML"
+						class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer"
+						title="Reset session to bundled sample datasets"
+					>
+						Reset
+					</button>
+					<button
+						type="button"
+						data-action="toggle-theme"
+						class="inline-flex items-center justify-center w-8 h-8 rounded-md text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer"
+						aria-label="Toggle color theme"
+					>
+						<span class="theme-icon-light items-center" aria-hidden="true">
+							<svg viewBox="0 0 16 16" fill="none" class="w-3.5 h-3.5">
+								<circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.5"></circle>
+								<path d="M8 1.5v1.75M8 12.75v1.75M1.5 8h1.75M12.75 8h1.75M3.4 3.4l1.25 1.25M11.35 11.35l1.25 1.25M12.6 3.4l-1.25 1.25M4.65 11.35L3.4 12.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+							</svg>
+						</span>
+						<span class="theme-icon-dark items-center" aria-hidden="true">
+							<svg viewBox="0 0 16 16" fill="none" class="w-3.5 h-3.5">
+								<path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path>
+							</svg>
+						</span>
+					</button>
+				</div>
+			</header>
+
+			@WorkspaceMain(vm)
+
+			<dialog id="import-dialog" class="studio-dialog" closedby="any" aria-labelledby="import-dialog-title">
+				<div class="flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated">
+					<div>
+						<h2 id="import-dialog-title" class="text-sm font-semibold text-ink">Import Tabular Files</h2>
+						<p class="text-[11px] text-ink-secondary">CSV, TSV, Excel (.xlsx/.xls), or Parquet — loaded losslessly by Datagrunt</p>
+					</div>
+					<button
+						type="button"
+						data-action="close-import"
+						class="w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer"
+						aria-label="Close import dialog"
+					>
+						<svg viewBox="0 0 16 16" fill="none" class="w-4 h-4" aria-hidden="true">
+							<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path>
+						</svg>
+					</button>
+				</div>
+				<div id="import-dialog-body" class="p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll">
+					@ImportDropzone("")
+				</div>
+			</dialog>
+
+			<div id="toast-stack" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none" aria-live="polite"></div>
+		</body>
+	</html>
+}
+
+templ WorkspaceMain(vm PageVM) {
+	<main id="workspace-main" class="h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden">
+		@DatasetRail(vm.Datasets, vm.ActiveDatasetID, false)
+		<section class="flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas">
+			<div id="workbench-pane" class="shrink-0 border-b border-subtle bg-panel">
+				@WorkbenchPanel(vm.Workbench)
+			</div>
+			<div id="results-pane" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+				@ResultsPanel(vm.Results)
+			</div>
+		</section>
+	</main>
+}
