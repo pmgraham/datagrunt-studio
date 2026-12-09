@@ -1,0 +1,1469 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/pmgraham/datagrunt-studio/internal/worker"
+)
+
+templ PDFWorkspace(vm PDFWorkspaceVM) {
+	<main id="workspace-main" class="h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden">
+		@PDFRail(vm.Documents, activeDocID(vm.Active), false)
+		<section id="pdf-detail-pane" class="flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas">
+			@PDFDetailPanel(vm)
+		</section>
+	</main>
+}
+
+func activeDocID(doc *worker.PDFDocumentDetail) string {
+	if doc == nil {
+		return ""
+	}
+	return doc.DocID
+}
+
+templ PDFRail(docs []worker.PDFDocumentListItem, activeID string, oob bool) {
+	<aside
+		id="pdf-rail"
+		if oob {
+			hx-swap-oob="outerHTML"
+		}
+		class="w-64 shrink-0 bg-panel border-r border-subtle flex flex-col overflow-hidden"
+		aria-label="PDF documents"
+	>
+		<div class="p-3 border-b border-subtle bg-elevated/40">
+			<div class="flex items-center justify-between mb-2">
+				<span class="text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+					Extract PDF
+				</span>
+				<span id="pdf-extract-spinner" class="htmx-indicator text-[11px] text-accent font-medium">
+					Extracting...
+				</span>
+			</div>
+			<form
+				hx-post="/pdf/extract"
+				hx-encoding="multipart/form-data"
+				hx-target="#pdf-detail-pane"
+				hx-swap="innerHTML"
+				hx-indicator="#pdf-extract-spinner"
+				class="space-y-2"
+			>
+				<label
+					data-dropzone="pdf"
+					class="block rounded-lg border border-dashed border-strong bg-canvas/80 hover:border-emerald-500 px-3 py-3 text-center cursor-pointer transition-colors"
+				>
+					<input
+						type="file"
+						name="file"
+						accept=".pdf,application/pdf"
+						required
+						class="block w-full text-[11px] text-ink-secondary file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-[11px] file:font-medium file:bg-elevated file:text-ink hover:file:bg-surface-hover cursor-pointer"
+					/>
+					<p class="mt-1 text-[10px] text-ink-muted">Drop a .pdf or click to choose</p>
+				</label>
+
+				<div class="grid grid-cols-2 gap-1.5">
+					<div>
+						<label for="pdf-ocr-mode" class="block text-[10px] text-ink-muted mb-0.5">OCR Mode</label>
+						<select
+							id="pdf-ocr-mode"
+							name="ocr"
+							class="w-full rounded-md border border-subtle bg-canvas px-2 py-1 text-[11px] text-ink focus:outline-none focus:border-emerald-500"
+						>
+							<option value="auto" selected>Auto (default)</option>
+							<option value="always">Always OCR</option>
+							<option value="never">Digital only</option>
+						</select>
+					</div>
+					<div>
+						<label for="pdf-dpi" class="block text-[10px] text-ink-muted mb-0.5">Render DPI</label>
+						<select
+							id="pdf-dpi"
+							name="dpi"
+							class="w-full rounded-md border border-subtle bg-canvas px-2 py-1 text-[11px] text-ink font-mono-code focus:outline-none focus:border-emerald-500"
+						>
+							<option value="150">150 DPI</option>
+							<option value="200" selected>200 DPI</option>
+							<option value="300">300 DPI</option>
+						</select>
+					</div>
+				</div>
+
+				<details class="text-[11px]">
+					<summary class="text-ink-muted hover:text-ink cursor-pointer select-none">
+						Password-protected PDF (optional)
+					</summary>
+					<input
+						type="password"
+						name="password"
+						autocomplete="off"
+						placeholder="PDF password (never saved)"
+						class="mt-1.5 w-full rounded-md border border-subtle bg-canvas px-2 py-1 text-xs text-ink focus:outline-none focus:border-emerald-500 select-text"
+					/>
+				</details>
+
+				<button
+					type="submit"
+					class="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+				>
+					Extract PDF
+				</button>
+			</form>
+		</div>
+
+		<div class="px-3 py-2 border-b border-subtle flex items-center justify-between">
+			<span class="text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
+				Documents ({ fmt.Sprintf("%d", len(docs)) })
+			</span>
+			<span class="text-[10px] text-ink-muted font-mono-code">documents.*</span>
+		</div>
+
+		<div class="flex-1 overflow-y-auto studio-scroll p-2 space-y-1.5 select-text">
+			if len(docs) == 0 {
+				<div class="p-4 text-center rounded-lg border border-dashed border-strong bg-elevated/40">
+					<p class="text-xs font-medium text-ink">No PDFs extracted yet</p>
+					<p class="text-[11px] text-ink-secondary mt-1">
+						Upload a PDF above to inspect pages, tables, elements, and run AI rationalization.
+					</p>
+				</div>
+			}
+			for _, d := range docs {
+				@pdfDocCard(d, d.DocID == activeID)
+			}
+		</div>
+	</aside>
+}
+
+templ pdfDocCard(doc worker.PDFDocumentListItem, active bool) {
+	<div
+		class={
+			"rounded-lg border transition-colors",
+			templ.KV("bg-accent-soft border-emerald-500/40", active),
+			templ.KV("bg-elevated/40 border-subtle hover:border-strong", !active),
+		}
+	>
+		<div class="px-2.5 py-2 flex items-start justify-between gap-2">
+			<button
+				type="button"
+				hx-get={ "/pdf/" + doc.DocID + "/select?tab=pages" }
+				hx-target="#pdf-detail-pane"
+				hx-swap="innerHTML"
+				class="flex-1 min-w-0 text-left cursor-pointer group"
+			>
+				<div class="flex items-center gap-1.5 min-w-0">
+					<span class="px-1 py-0.5 rounded text-[9px] font-bold font-mono-code bg-elevated border border-subtle text-ink-secondary shrink-0">
+						PDF
+					</span>
+					<span class="text-xs font-medium text-ink truncate group-hover:text-accent">
+						{ doc.Filename }
+					</span>
+				</div>
+				<div class="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-ink-muted font-mono-code">
+					<span>{ fmt.Sprintf("%d", doc.PageCount) }p</span>
+					<span>·</span>
+					<span>{ FormatCount(doc.ElementCount) } el</span>
+					if doc.TableCount > 0 {
+						<span>·</span>
+						<span>{ fmt.Sprintf("%d", doc.TableCount) } tbl</span>
+					}
+					if doc.HiddenElementCount > 0 {
+						<span class="px-1 rounded bg-amber-500/15 text-amber-500 border border-amber-500/30">
+							{ fmt.Sprintf("%d", doc.HiddenElementCount) } hidden
+						</span>
+					}
+					if doc.HasRationalization {
+						<span class="px-1 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+							AI
+						</span>
+					}
+				</div>
+			</button>
+			<button
+				type="button"
+				hx-delete={ "/pdf/" + doc.DocID }
+				hx-target="#pdf-detail-pane"
+				hx-swap="innerHTML"
+				class="p-1 rounded text-ink-muted hover:text-danger hover:bg-surface-hover cursor-pointer shrink-0"
+				aria-label={ "Remove " + doc.Filename }
+				title="Remove PDF document"
+			>
+				<svg viewBox="0 0 16 16" fill="none" class="w-3.5 h-3.5" aria-hidden="true">
+					<path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+				</svg>
+			</button>
+		</div>
+	</div>
+}
+
+templ PDFDetailPanel(vm PDFWorkspaceVM) {
+	if vm.ErrorMessage != "" {
+		<div class="m-4 px-3.5 py-2.5 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-danger select-text">
+			{ vm.ErrorMessage }
+		</div>
+	}
+
+	if vm.Active == nil {
+		<div class="flex-1 flex items-center justify-center p-8 overflow-y-auto studio-scroll">
+			<div class="max-w-xl w-full space-y-5">
+				<div class="space-y-1.5">
+					<span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-accent-soft text-accent border border-emerald-500/30">
+						Datagrunt PDF + Rationalization
+					</span>
+					<h1 class="text-lg font-semibold text-ink tracking-tight">
+						Extract and rationalize PDF documents straight into DuckDB
+					</h1>
+					<p class="text-xs text-ink-secondary leading-relaxed">
+						Upload any PDF in the left rail. Datagrunt extracts 100% of text, tables, figures, and hidden-text signals deterministically, then lets you run grounded AI schema rationalization across Gemini, Anthropic, OpenAI, or local Ollama.
+					</p>
+				</div>
+				<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+					<div class="p-3.5 rounded-lg border border-subtle bg-panel space-y-1">
+						<div class="text-xs font-semibold text-ink">1. Deterministic Extraction</div>
+						<p class="text-[11px] text-ink-secondary">
+							Memory-capped PDFium workers extract pages, Markdown, tables, figures, and flag invisible text in hidden_reasons.
+						</p>
+					</div>
+					<div class="p-3.5 rounded-lg border border-subtle bg-panel space-y-1">
+						<div class="text-xs font-semibold text-ink">2. Schema Rationalization</div>
+						<p class="text-[11px] text-ink-secondary">
+							Define typed Pydantic fields visually, pick one or two models for consensus, and verify element-level provenance.
+						</p>
+					</div>
+					<div class="p-3.5 rounded-lg border border-subtle bg-panel space-y-1">
+						<div class="text-xs font-semibold text-ink">3. Live SQL Workbench</div>
+						<p class="text-[11px] text-ink-secondary">
+							Elements land in documents.* and rationalized records land in rationalized.* for instant SQL joins with CSV/Excel tables.
+						</p>
+					</div>
+				</div>
+			</div>
+		</div>
+	} else {
+		@pdfActiveHeader(*vm.Active)
+		@pdfSubTabs(vm.Active.DocID, vm.ActiveTab, *vm.Active)
+		if vm.ActiveTab == "rationalize" {
+			<div class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden select-text">
+				@pdfExtractedReferencePane(*vm.Active)
+				<div class="flex-1 min-w-0 min-h-0 overflow-y-auto studio-scroll p-4 bg-canvas">
+					@pdfRationalizeTab(vm)
+				</div>
+			</div>
+		} else {
+			<div class="flex-1 min-h-0 overflow-y-auto studio-scroll p-4 select-text">
+				switch vm.ActiveTab {
+					case "markdown":
+						@pdfMarkdownTab(*vm.Active)
+					case "json":
+						@pdfJSONTab(*vm.Active)
+					case "tables":
+						@pdfTablesTab(*vm.Active)
+					case "elements":
+						@pdfElementsTab(*vm.Active)
+					case "figures":
+						@pdfFiguresTab(*vm.Active)
+					default:
+						@pdfPagesTab(*vm.Active)
+				}
+			</div>
+			if vm.ActiveTab != "pages" && vm.ActiveTab != "figures" {
+				@pdfImageStrip(*vm.Active)
+			}
+		}
+	}
+}
+
+templ pdfActiveHeader(doc worker.PDFDocumentDetail) {
+	<div class="px-4 py-3 border-b border-subtle bg-panel flex flex-wrap items-center justify-between gap-3 shrink-0">
+		<div class="min-w-0">
+			<div class="flex items-center gap-2 min-w-0">
+				<h2 class="text-sm font-semibold text-ink truncate">{ doc.Filename }</h2>
+				<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-elevated text-ink-secondary border border-subtle">
+					OCR: { doc.OCR } · { fmt.Sprintf("%d", doc.DPI) } DPI
+				</span>
+				if doc.HiddenElementCount > 0 {
+					<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-amber-500/15 text-amber-500 border border-amber-500/30">
+						{ fmt.Sprintf("%d", doc.HiddenElementCount) } hidden text flagged
+					</span>
+				}
+			</div>
+			<div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-ink-secondary font-mono-code">
+				<span>{ fmt.Sprintf("%d", doc.PageCount) } pages</span>
+				<span>·</span>
+				<span>{ FormatCount(doc.ElementCount) } elements</span>
+				<span>·</span>
+				<span>{ fmt.Sprintf("%d", doc.TableCount) } tables</span>
+				<span>·</span>
+				<span>{ fmt.Sprintf("%d", doc.FigureCount) } figures</span>
+				if doc.ElementsTable != "" {
+					<span>·</span>
+					<span class="text-accent">{ doc.ElementsTable }</span>
+				}
+			</div>
+		</div>
+		<div class="flex flex-wrap items-center gap-1.5">
+			if doc.ElementsTable != "" {
+				<button
+					type="button"
+					hx-get={ "/pdf/" + doc.DocID + "/open-sql?table=" + doc.ElementsTable }
+					hx-target="#workspace-main"
+					hx-swap="outerHTML"
+					class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+				>
+					Query in SQL →
+				</button>
+			}
+			<details class="relative">
+				<summary class="list-none inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer">
+					Export ▾
+				</summary>
+				<div class="absolute right-0 mt-1 w-48 rounded-lg border border-strong bg-panel shadow-xl py-1 z-30">
+					@pdfExportLink(doc.DocID, "markdown", "Markdown (.md)")
+					@pdfExportLink(doc.DocID, "json", "Lossless JSON (.json)")
+					@pdfExportLink(doc.DocID, "jsonl", "Elements JSONL (.jsonl)")
+					@pdfExportLink(doc.DocID, "csv", "Elements CSV (.csv)")
+					@pdfExportLink(doc.DocID, "parquet", "Elements Parquet")
+					@pdfExportLink(doc.DocID, "page_images", "Page Images (.zip)")
+					if doc.FigureCount > 0 {
+						@pdfExportLink(doc.DocID, "images", "Extracted Images (.zip)")
+					}
+					@pdfExportLink(doc.DocID, "bundle", "Verified Bundle (.zip)")
+				</div>
+			</details>
+		</div>
+	</div>
+}
+
+templ pdfExportLink(docID, format, label string) {
+	<a
+		href={ templ.SafeURL("/pdf/" + docID + "/export?format=" + format) }
+		class="block px-3 py-1.5 text-xs text-ink hover:bg-surface-hover"
+	>
+		{ label }
+	</a>
+}
+
+templ pdfSubTabs(docID, activeTab string, doc worker.PDFDocumentDetail) {
+	<nav class="px-4 pt-2 border-b border-subtle bg-elevated/40 flex items-center gap-1 overflow-x-auto shrink-0" aria-label="PDF inspection tabs">
+		@pdfTabBtn(docID, "pages", fmt.Sprintf("Page Images (%d)", doc.PageCount), activeTab)
+		@pdfTabBtn(docID, "figures", fmt.Sprintf("Images (%d)", doc.FigureCount), activeTab)
+		@pdfTabBtn(docID, "markdown", "Markdown", activeTab)
+		@pdfTabBtn(docID, "json", "JSON", activeTab)
+		@pdfTabBtn(docID, "tables", fmt.Sprintf("Tables (%d)", doc.TableCount), activeTab)
+		@pdfTabBtn(docID, "elements", fmt.Sprintf("Elements (%d)", doc.ElementCount), activeTab)
+		@pdfTabBtn(docID, "rationalize", "Rationalize (AI)", activeTab)
+	</nav>
+}
+
+templ pdfTabBtn(docID, tab, label, active string) {
+	<button
+		type="button"
+		hx-get={ "/pdf/" + docID + "/select?tab=" + tab }
+		hx-target="#pdf-detail-pane"
+		hx-swap="innerHTML"
+		class={
+			"px-3 py-1.5 text-xs font-medium rounded-t-md border-b-2 transition-colors cursor-pointer whitespace-nowrap",
+			templ.KV("border-emerald-500 text-ink bg-panel", active == tab || (active == "" && tab == "pages")),
+			templ.KV("border-transparent text-ink-secondary hover:text-ink", active != tab && !(active == "" && tab == "pages")),
+		}
+	>
+		{ label }
+	</button>
+}
+
+templ pdfPagesTab(doc worker.PDFDocumentDetail) {
+	<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+		for _, p := range doc.Pages {
+			<article class="rounded-lg border border-subtle bg-panel overflow-hidden flex flex-col">
+				<div class="px-3 py-2 border-b border-subtle bg-elevated/50 flex flex-wrap items-center justify-between gap-2">
+					<div class="flex items-center gap-2">
+						<span class="text-xs font-semibold text-ink font-mono-code">
+							Page { fmt.Sprintf("%d", p.PageNumber) }
+						</span>
+						<span class={ "px-1.5 py-0.5 rounded text-[10px] font-mono-code border " + RouteBadgeClass(p.Route) }>
+							{ p.Route }
+						</span>
+						if p.Status != "ok" {
+							<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-red-500/15 text-danger border border-red-500/30">
+								{ p.Status }
+							</span>
+						}
+					</div>
+					<div class="flex items-center gap-2 text-[10px] text-ink-muted font-mono-code">
+						<span>{ fmt.Sprintf("%.0f×%.0f pt", p.WidthPt, p.HeightPt) }</span>
+						<span>·</span>
+						<span>{ fmt.Sprintf("%d", p.ElementCount) } el</span>
+						if p.HiddenCount > 0 {
+							<span class="text-amber-500">{ fmt.Sprintf("%d", p.HiddenCount) } hidden</span>
+						}
+						if p.HasPreview {
+							<a
+								href={ templ.SafeURL(fmt.Sprintf("/pdf/%s/page/%d?download=1", doc.DocID, p.PageNumber)) }
+								class="px-1.5 py-0.5 rounded bg-elevated hover:bg-surface-hover text-ink border border-subtle"
+							>
+								PNG
+							</a>
+						}
+					</div>
+				</div>
+				if p.Error != nil && *p.Error != "" {
+					<div class="px-3 py-2 bg-red-500/10 text-xs text-danger border-b border-subtle">
+						Page error: { *p.Error }
+					</div>
+				}
+				if len(p.Warnings) > 0 || len(p.ImageOnlyReasons) > 0 {
+					<div class="px-3 py-1.5 bg-amber-500/10 text-[11px] text-amber-500 border-b border-subtle space-y-0.5">
+						for _, w := range p.Warnings {
+							<div>Warning: { w }</div>
+						}
+						if len(p.ImageOnlyReasons) > 0 {
+							<div>Image-only signals: { strings.Join(p.ImageOnlyReasons, ", ") }</div>
+						}
+					</div>
+				}
+				<div class="p-3 bg-canvas/60 flex items-center justify-center min-h-48">
+					if p.HasPreview {
+						<button
+							type="button"
+							data-action="open-lightbox"
+							data-img-src={ fmt.Sprintf("/pdf/%s/page/%d", doc.DocID, p.PageNumber) }
+							data-img-download={ fmt.Sprintf("/pdf/%s/page/%d?download=1", doc.DocID, p.PageNumber) }
+							data-img-title={ fmt.Sprintf("%s · Page %d", doc.Filename, p.PageNumber) }
+							class="cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-emerald-500 rounded"
+							title="Click to inspect full page image"
+						>
+							<img
+								src={ fmt.Sprintf("/pdf/%s/page/%d", doc.DocID, p.PageNumber) }
+								alt={ fmt.Sprintf("%s page %d preview", doc.Filename, p.PageNumber) }
+								loading="lazy"
+								class="max-h-[34rem] w-auto rounded border border-subtle shadow-sm bg-white"
+							/>
+						</button>
+					} else {
+						<span class="text-xs text-ink-muted">Preview image unavailable for this page</span>
+					}
+				</div>
+			</article>
+		}
+	</div>
+}
+
+templ pdfMarkdownTab(doc worker.PDFDocumentDetail) {
+	<div class="rounded-lg border border-subtle bg-panel overflow-hidden">
+		<div class="px-3.5 py-2 border-b border-subtle bg-elevated/50 flex items-center justify-between">
+			<span class="text-xs font-medium text-ink">Extracted Markdown</span>
+			<button
+				type="button"
+				data-action="copy-target"
+				data-target="pdf-markdown-pre"
+				class="px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+			>
+				Copy Markdown
+			</button>
+		</div>
+		<pre id="pdf-markdown-pre" class="p-4 text-xs leading-relaxed font-mono-code text-ink whitespace-pre-wrap break-words overflow-x-auto">{ doc.Markdown }</pre>
+	</div>
+}
+
+templ pdfJSONTab(doc worker.PDFDocumentDetail) {
+	<div class="rounded-lg border border-subtle bg-panel overflow-hidden">
+		<div class="px-3.5 py-2 border-b border-subtle bg-elevated/50 flex flex-wrap items-center justify-between gap-2">
+			<div class="flex items-center gap-2">
+				<span class="text-xs font-medium text-ink">Extracted Lossless JSON</span>
+				if doc.JSONTruncated {
+					<span class="text-[11px] text-amber-500 font-mono-code">(preview truncated at 512 KB; download full JSON)</span>
+				}
+			</div>
+			<div class="flex items-center gap-1.5">
+				<button
+					type="button"
+					data-action="copy-target"
+					data-target="pdf-json-pre"
+					class="px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+				>
+					Copy JSON
+				</button>
+				<a
+					href={ templ.SafeURL("/pdf/" + doc.DocID + "/export?format=json") }
+					class="px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors"
+				>
+					Download JSON
+				</a>
+			</div>
+		</div>
+		<pre id="pdf-json-pre" class="p-4 text-xs leading-relaxed font-mono-code text-ink whitespace-pre-wrap break-words overflow-x-auto">{ doc.JSONText }</pre>
+	</div>
+}
+
+templ pdfTablesTab(doc worker.PDFDocumentDetail) {
+	if len(doc.Tables) == 0 {
+		<div class="p-8 text-center rounded-lg border border-dashed border-strong bg-panel">
+			<p class="text-xs font-medium text-ink">No tables detected in this PDF</p>
+			<p class="text-[11px] text-ink-secondary mt-1">
+				Use the Rationalize (AI) tab to extract structured tabular rows from prose or complex layouts.
+			</p>
+		</div>
+	} else {
+		<div class="space-y-4">
+			for _, tbl := range doc.Tables {
+				<div class="rounded-lg border border-subtle bg-panel overflow-hidden">
+					<div class="px-3.5 py-2 border-b border-subtle bg-elevated/50 flex flex-wrap items-center justify-between gap-2">
+						<div class="flex items-center gap-2 text-xs">
+							<span class="font-semibold text-ink">Table { fmt.Sprintf("%d", tbl.Index+1) }</span>
+							<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-elevated text-ink-secondary border border-subtle">
+								Page { fmt.Sprintf("%d", tbl.PageNumber) }
+							</span>
+							<span class="text-[11px] text-ink-muted font-mono-code">
+								{ fmt.Sprintf("%d rows × %d cols", tbl.RowCount, tbl.ColCount) } · { tbl.ExtractionMethod }
+							</span>
+						</div>
+						<button
+							type="button"
+							hx-post={ fmt.Sprintf("/pdf/%s/tables/%d/ingest", doc.DocID, tbl.Index) }
+							hx-swap="none"
+							class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+						>
+							Load into DuckDB
+						</button>
+					</div>
+					<div class="overflow-x-auto studio-scroll">
+						<table class="w-full text-left border-collapse text-xs">
+							if len(tbl.Headers) > 0 {
+								<thead>
+									<tr class="border-b border-subtle bg-elevated/40">
+										for _, h := range tbl.Headers {
+											<th class="px-3 py-1.5 font-semibold text-ink font-mono-code whitespace-nowrap">{ h }</th>
+										}
+									</tr>
+								</thead>
+							}
+							<tbody>
+								for _, row := range tbl.Rows {
+									<tr class="border-b border-subtle/60 hover:bg-surface-hover/40">
+										for _, cell := range row {
+											<td class="px-3 py-1.5 text-ink whitespace-nowrap">{ cell }</td>
+										}
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+					if tbl.Truncated {
+						<div class="px-3.5 py-1.5 text-[11px] text-ink-muted bg-elevated/30 border-t border-subtle">
+							Showing first 100 rows. Load into DuckDB to query all { FormatCount(tbl.RowCount) } rows.
+						</div>
+					}
+				</div>
+			}
+		</div>
+	}
+}
+
+templ pdfElementsTab(doc worker.PDFDocumentDetail) {
+	<div class="rounded-lg border border-subtle bg-panel overflow-hidden">
+		<div class="px-3.5 py-2 border-b border-subtle bg-elevated/50 flex items-center justify-between text-xs">
+			<span class="font-medium text-ink">
+				Structured Document Elements ({ FormatCount(doc.ElementCount) })
+			</span>
+			if doc.ElementsTruncated {
+				<span class="text-[11px] text-ink-muted">Showing first 250 elements (query { doc.ElementsTable } in SQL for all)</span>
+			}
+		</div>
+		<div class="overflow-x-auto studio-scroll">
+			<table class="w-full text-left border-collapse text-xs">
+				<thead>
+					<tr class="border-b border-subtle bg-elevated/40 text-[11px] text-ink-secondary">
+						<th class="px-3 py-2 font-mono-code">Page</th>
+						<th class="px-3 py-2 font-mono-code">Type</th>
+						<th class="px-3 py-2 font-mono-code">Element ID</th>
+						<th class="px-3 py-2">Content</th>
+						<th class="px-3 py-2">Visibility</th>
+					</tr>
+				</thead>
+				<tbody>
+					for _, el := range doc.Elements {
+						<tr class="border-b border-subtle/60 hover:bg-surface-hover/40 align-top">
+							<td class="px-3 py-1.5 font-mono-code text-ink-secondary whitespace-nowrap">p.{ fmt.Sprintf("%d", el.PageNumber) }</td>
+							<td class="px-3 py-1.5 whitespace-nowrap">
+								<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-elevated border border-subtle text-ink">
+									{ el.Type }
+								</span>
+							</td>
+							<td class="px-3 py-1.5 font-mono-code text-[11px] text-ink-muted whitespace-nowrap">{ el.ElementID }</td>
+							<td class="px-3 py-1.5 text-ink max-w-xl break-words">{ el.Text }</td>
+							<td class="px-3 py-1.5 whitespace-nowrap">
+								if len(el.HiddenReasons) == 0 {
+									<span class="text-[10px] text-ink-muted">visible</span>
+								} else {
+									<div class="flex flex-wrap gap-1">
+										for _, reason := range el.HiddenReasons {
+											<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-amber-500/15 text-amber-500 border border-amber-500/30">
+												{ reason }
+											</span>
+										}
+									</div>
+								}
+							</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		</div>
+	</div>
+}
+
+templ pdfFiguresTab(doc worker.PDFDocumentDetail) {
+	if len(doc.Figures) == 0 {
+		<div class="p-8 text-center rounded-lg border border-dashed border-strong bg-panel space-y-2">
+			<p class="text-xs font-medium text-ink">No embedded raster images detected in this PDF</p>
+			<p class="text-[11px] text-ink-secondary">
+				This document contains vector text/tables without standalone embedded images. View full rendered pages under the Page Images tab.
+			</p>
+			<button
+				type="button"
+				hx-get={ "/pdf/" + doc.DocID + "/select?tab=pages" }
+				hx-target="#pdf-detail-pane"
+				hx-swap="innerHTML"
+				class="inline-flex items-center px-3 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover cursor-pointer"
+			>
+				View Page Images ({ fmt.Sprintf("%d", doc.PageCount) })
+			</button>
+		</div>
+	} else {
+		<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+			for _, fig := range doc.Figures {
+				<figure class="rounded-lg border border-subtle bg-panel overflow-hidden flex flex-col">
+					<div class="px-3 py-2 border-b border-subtle bg-elevated/50 flex items-center justify-between gap-2 text-[11px] font-mono-code text-ink-secondary">
+						<span>Page { fmt.Sprintf("%d", fig.PageNumber) } · Image { fmt.Sprintf("%d", fig.Index+1) }</span>
+						<div class="flex items-center gap-2">
+							if fig.WidthPx > 0 && fig.HeightPx > 0 {
+								<span>{ fmt.Sprintf("%d×%d px", fig.WidthPx, fig.HeightPx) }</span>
+							}
+							if fig.Filename != "" {
+								<a
+									href={ templ.SafeURL(fmt.Sprintf("/pdf/%s/figure/%s?download=1", doc.DocID, fig.Filename)) }
+									class="px-1.5 py-0.5 rounded bg-elevated hover:bg-surface-hover text-ink border border-subtle text-[10px]"
+								>
+									PNG
+								</a>
+							}
+						</div>
+					</div>
+					<div class="p-3 bg-canvas/60 flex-1 flex items-center justify-center min-h-36">
+						if fig.Filename != "" {
+							<button
+								type="button"
+								data-action="open-lightbox"
+								data-img-src={ fmt.Sprintf("/pdf/%s/figure/%s", doc.DocID, fig.Filename) }
+								data-img-download={ fmt.Sprintf("/pdf/%s/figure/%s?download=1", doc.DocID, fig.Filename) }
+								data-img-title={ fmt.Sprintf("%s · Image %d (Page %d)", doc.Filename, fig.Index+1, fig.PageNumber) }
+								class="cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-emerald-500 rounded"
+								title="Click to inspect full image"
+							>
+								<img
+									src={ fmt.Sprintf("/pdf/%s/figure/%s", doc.DocID, fig.Filename) }
+									alt={ fig.Caption }
+									loading="lazy"
+									class="max-h-64 w-auto rounded border border-subtle bg-white"
+								/>
+							</button>
+						} else {
+							<span class="text-xs text-ink-muted">Image binary not exported</span>
+						}
+					</div>
+					if fig.Caption != "" {
+						<figcaption class="px-3 py-2 text-xs text-ink-secondary border-t border-subtle">
+							{ fig.Caption }
+						</figcaption>
+					}
+				</figure>
+			}
+		</div>
+	}
+}
+
+templ pdfImageStrip(doc worker.PDFDocumentDetail) {
+	<div id="pdf-image-strip" class="shrink-0 border-t border-subtle bg-panel px-4 py-2.5 flex flex-col gap-2">
+		<div class="flex items-center justify-between gap-2">
+			<div class="flex items-center gap-1.5">
+				<button
+					type="button"
+					data-action="switch-strip"
+					data-strip-target="pages"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-accent-soft text-accent border border-emerald-500/30 cursor-pointer"
+				>
+					Page Images ({ fmt.Sprintf("%d", doc.PageCount) })
+				</button>
+				<button
+					type="button"
+					data-action="switch-strip"
+					data-strip-target="figures"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer"
+				>
+					Extracted Images ({ fmt.Sprintf("%d", doc.FigureCount) })
+				</button>
+			</div>
+			<span class="text-[10px] text-ink-muted">Click any thumbnail to zoom</span>
+		</div>
+
+		<div data-strip-pane="pages" class="flex items-center gap-2.5 overflow-x-auto studio-scroll pb-0.5">
+			for _, p := range doc.Pages {
+				if p.HasPreview {
+					<button
+						type="button"
+						data-action="open-lightbox"
+						data-img-src={ fmt.Sprintf("/pdf/%s/page/%d", doc.DocID, p.PageNumber) }
+						data-img-download={ fmt.Sprintf("/pdf/%s/page/%d?download=1", doc.DocID, p.PageNumber) }
+						data-img-title={ fmt.Sprintf("%s · Page %d", doc.Filename, p.PageNumber) }
+						class="group shrink-0 flex flex-col items-center gap-1 cursor-zoom-in"
+					>
+						<div class="h-20 w-16 rounded border border-subtle group-hover:border-emerald-500 bg-white overflow-hidden flex items-center justify-center shadow-xs transition-colors">
+							<img
+								src={ fmt.Sprintf("/pdf/%s/page/%d", doc.DocID, p.PageNumber) }
+								alt={ fmt.Sprintf("Page %d", p.PageNumber) }
+								loading="lazy"
+								class="max-h-full max-w-full object-contain"
+							/>
+						</div>
+						<span class="text-[10px] font-mono-code text-ink-muted group-hover:text-ink">p.{ fmt.Sprintf("%d", p.PageNumber) }</span>
+					</button>
+				}
+			}
+		</div>
+
+		<div data-strip-pane="figures" hidden class="flex items-center gap-2.5 overflow-x-auto studio-scroll pb-0.5">
+			if len(doc.Figures) == 0 {
+				<span class="text-[11px] text-ink-muted py-3">No embedded images detected in this PDF.</span>
+			} else {
+				for _, fig := range doc.Figures {
+					if fig.Filename != "" {
+						<button
+							type="button"
+							data-action="open-lightbox"
+							data-img-src={ fmt.Sprintf("/pdf/%s/figure/%s", doc.DocID, fig.Filename) }
+							data-img-download={ fmt.Sprintf("/pdf/%s/figure/%s?download=1", doc.DocID, fig.Filename) }
+							data-img-title={ fmt.Sprintf("%s · Image %d (Page %d)", doc.Filename, fig.Index+1, fig.PageNumber) }
+							class="group shrink-0 flex flex-col items-center gap-1 cursor-zoom-in"
+						>
+							<div class="h-20 w-24 rounded border border-subtle group-hover:border-emerald-500 bg-white overflow-hidden flex items-center justify-center shadow-xs transition-colors">
+								<img
+									src={ fmt.Sprintf("/pdf/%s/figure/%s", doc.DocID, fig.Filename) }
+									alt={ fmt.Sprintf("Image %d", fig.Index+1) }
+									loading="lazy"
+									class="max-h-full max-w-full object-contain"
+								/>
+							</div>
+							<span class="text-[10px] font-mono-code text-ink-muted group-hover:text-ink">img { fmt.Sprintf("%d", fig.Index+1) } (p.{ fmt.Sprintf("%d", fig.PageNumber) })</span>
+						</button>
+					}
+				}
+			}
+		</div>
+	</div>
+}
+
+templ pdfExtractedReferencePane(doc worker.PDFDocumentDetail) {
+	<section
+		id="pdf-extracted-reference"
+		class="lg:w-[40%] xl:w-[42%] shrink-0 border-b lg:border-b-0 lg:border-r border-subtle flex flex-col min-h-64 lg:min-h-0 max-h-[42vh] lg:max-h-none bg-panel/40 overflow-hidden"
+		aria-label="Extracted document reference"
+	>
+		<div class="px-3 py-2 border-b border-subtle bg-elevated/50 flex flex-wrap items-center justify-between gap-1.5 shrink-0">
+			<span class="text-[10px] font-semibold uppercase tracking-wider text-ink-secondary">
+				Extracted Data
+			</span>
+			<div class="flex flex-wrap items-center gap-1">
+				<button
+					type="button"
+					data-action="switch-ref-pane"
+					data-ref-target="markdown"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-accent-soft text-accent border border-emerald-500/30 cursor-pointer"
+				>
+					Markdown
+				</button>
+				<button
+					type="button"
+					data-action="switch-ref-pane"
+					data-ref-target="json"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer"
+				>
+					JSON
+				</button>
+				<button
+					type="button"
+					data-action="switch-ref-pane"
+					data-ref-target="pages"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer"
+				>
+					Page Images ({ fmt.Sprintf("%d", doc.PageCount) })
+				</button>
+				<button
+					type="button"
+					data-action="switch-ref-pane"
+					data-ref-target="tables"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer"
+				>
+					Tables ({ fmt.Sprintf("%d", doc.TableCount) })
+				</button>
+				<button
+					type="button"
+					data-action="switch-ref-pane"
+					data-ref-target="elements"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer"
+				>
+					Elements ({ fmt.Sprintf("%d", doc.ElementCount) })
+				</button>
+				<button
+					type="button"
+					data-action="switch-ref-pane"
+					data-ref-target="figures"
+					class="px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer"
+				>
+					Images ({ fmt.Sprintf("%d", doc.FigureCount) })
+				</button>
+			</div>
+		</div>
+
+		<div class="flex-1 min-h-0 overflow-y-auto studio-scroll p-3">
+			<div data-ref-pane="markdown">
+				<pre class="p-3 rounded-lg border border-subtle bg-panel text-[11px] leading-relaxed font-mono-code text-ink whitespace-pre-wrap break-words">{ doc.Markdown }</pre>
+			</div>
+
+			<div data-ref-pane="json" hidden>
+				<pre class="p-3 rounded-lg border border-subtle bg-panel text-[11px] leading-relaxed font-mono-code text-ink whitespace-pre-wrap break-words">{ doc.JSONText }</pre>
+			</div>
+
+			<div data-ref-pane="pages" hidden class="space-y-3">
+				for _, p := range doc.Pages {
+					<div class="rounded-lg border border-subtle bg-panel overflow-hidden">
+						<div class="px-2.5 py-1.5 border-b border-subtle bg-elevated/40 flex items-center justify-between text-[11px] font-mono-code">
+							<span class="font-semibold text-ink">Page { fmt.Sprintf("%d", p.PageNumber) }</span>
+							<span class={ "px-1.5 py-0.5 rounded text-[10px] border " + RouteBadgeClass(p.Route) }>{ p.Route }</span>
+						</div>
+						<div class="p-2 bg-canvas/60 flex justify-center">
+							if p.HasPreview {
+								<button
+									type="button"
+									data-action="open-lightbox"
+									data-img-src={ fmt.Sprintf("/pdf/%s/page/%d", doc.DocID, p.PageNumber) }
+									data-img-download={ fmt.Sprintf("/pdf/%s/page/%d?download=1", doc.DocID, p.PageNumber) }
+									data-img-title={ fmt.Sprintf("%s · Page %d", doc.Filename, p.PageNumber) }
+									class="cursor-zoom-in"
+									title="Click to zoom"
+								>
+									<img
+										src={ fmt.Sprintf("/pdf/%s/page/%d", doc.DocID, p.PageNumber) }
+										alt={ fmt.Sprintf("Page %d", p.PageNumber) }
+										loading="lazy"
+										class="max-w-full w-auto rounded border border-subtle bg-white"
+									/>
+								</button>
+							} else {
+								<span class="text-xs text-ink-muted py-4">Preview unavailable</span>
+							}
+						</div>
+					</div>
+				}
+			</div>
+
+			<div data-ref-pane="tables" hidden class="space-y-3">
+				if len(doc.Tables) == 0 {
+					<p class="text-xs text-ink-muted py-4 text-center">No tables detected in this PDF.</p>
+				} else {
+					for _, tbl := range doc.Tables {
+						<div class="rounded-lg border border-subtle bg-panel overflow-hidden">
+							<div class="px-2.5 py-1.5 border-b border-subtle bg-elevated/40 flex items-center justify-between text-[11px] font-mono-code text-ink-secondary">
+								<span class="font-semibold text-ink">Table { fmt.Sprintf("%d", tbl.Index+1) } (p.{ fmt.Sprintf("%d", tbl.PageNumber) })</span>
+								<span>{ fmt.Sprintf("%d×%d", tbl.RowCount, tbl.ColCount) }</span>
+							</div>
+							<div class="overflow-x-auto studio-scroll">
+								<table class="w-full text-left border-collapse text-[11px]">
+									if len(tbl.Headers) > 0 {
+										<thead>
+											<tr class="border-b border-subtle bg-elevated/30">
+												for _, h := range tbl.Headers {
+													<th class="px-2 py-1 font-semibold font-mono-code text-ink whitespace-nowrap">{ h }</th>
+												}
+											</tr>
+										</thead>
+									}
+									<tbody>
+										for _, row := range tbl.Rows {
+											<tr class="border-b border-subtle/50">
+												for _, cell := range row {
+													<td class="px-2 py-1 text-ink whitespace-nowrap">{ cell }</td>
+												}
+											</tr>
+										}
+									</tbody>
+								</table>
+							</div>
+						</div>
+					}
+				}
+			</div>
+
+			<div data-ref-pane="elements" hidden class="space-y-1.5">
+				for _, el := range doc.Elements {
+					<div class="p-2 rounded border border-subtle bg-panel space-y-1">
+						<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-code text-ink-muted">
+							<span>p.{ fmt.Sprintf("%d", el.PageNumber) }</span>
+							<span class="px-1 py-0.5 rounded bg-elevated border border-subtle text-ink">{ el.Type }</span>
+							<span>{ el.ElementID }</span>
+							for _, reason := range el.HiddenReasons {
+								<span class="px-1 py-0.5 rounded bg-amber-500/15 text-amber-500 border border-amber-500/30">{ reason }</span>
+							}
+						</div>
+						<p class="text-[11px] text-ink break-words">{ el.Text }</p>
+					</div>
+				}
+			</div>
+
+			<div data-ref-pane="figures" hidden class="space-y-3">
+				if len(doc.Figures) == 0 {
+					<p class="text-xs text-ink-muted py-4 text-center">No embedded raster images detected in this PDF.</p>
+				} else {
+					for _, fig := range doc.Figures {
+						if fig.Filename != "" {
+							<div class="rounded-lg border border-subtle bg-panel overflow-hidden">
+								<div class="px-2.5 py-1.5 border-b border-subtle bg-elevated/40 flex items-center justify-between text-[11px] font-mono-code text-ink-secondary">
+									<span>Image { fmt.Sprintf("%d", fig.Index+1) } (p.{ fmt.Sprintf("%d", fig.PageNumber) })</span>
+									if fig.WidthPx > 0 && fig.HeightPx > 0 {
+										<span>{ fmt.Sprintf("%d×%d px", fig.WidthPx, fig.HeightPx) }</span>
+									}
+								</div>
+								<div class="p-2 bg-canvas/60 flex justify-center">
+									<button
+										type="button"
+										data-action="open-lightbox"
+										data-img-src={ fmt.Sprintf("/pdf/%s/figure/%s", doc.DocID, fig.Filename) }
+										data-img-download={ fmt.Sprintf("/pdf/%s/figure/%s?download=1", doc.DocID, fig.Filename) }
+										data-img-title={ fmt.Sprintf("%s · Image %d (Page %d)", doc.Filename, fig.Index+1, fig.PageNumber) }
+										class="cursor-zoom-in"
+									>
+										<img
+											src={ fmt.Sprintf("/pdf/%s/figure/%s", doc.DocID, fig.Filename) }
+											alt={ fig.Caption }
+											loading="lazy"
+											class="max-h-60 w-auto rounded border border-subtle bg-white"
+										/>
+									</button>
+								</div>
+							</div>
+						}
+					}
+				}
+			</div>
+		</div>
+	</section>
+}
+
+templ pdfRationalizeTab(vm PDFWorkspaceVM) {
+	<div class="space-y-4">
+		@templ.JSONScript("pdf-presets-data", PDFPresets())
+		<form
+			id="pdf-rationalize-form"
+			hx-post={ "/pdf/" + vm.Active.DocID + "/rationalize" }
+			hx-target="#pdf-rationalize-results"
+			hx-swap="innerHTML"
+			hx-indicator="#rat-spinner"
+			class="rounded-lg border border-subtle bg-panel p-4 space-y-4"
+		>
+			<div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-subtle">
+				<div>
+					<h3 class="text-xs font-semibold text-ink uppercase tracking-wider">
+						Schema-Driven AI Rationalization
+					</h3>
+					<p class="text-[11px] text-ink-secondary mt-0.5">
+						Compiles your fields into a typed Pydantic schema and runs grounded datagrunt.rationalize() into DuckDB.
+					</p>
+				</div>
+				<div class="flex flex-wrap items-center gap-1.5">
+					<span class="text-[10px] text-ink-muted uppercase tracking-wider mr-1">Presets:</span>
+					for _, preset := range PDFPresets() {
+						<button
+							type="button"
+							data-action="apply-pdf-preset"
+							data-preset-id={ preset.ID }
+							class="px-2 py-1 rounded text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+						>
+							{ preset.Label }
+						</button>
+					}
+				</div>
+			</div>
+
+			<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+				<div>
+					<label for="rat-schema-name" class="block text-[11px] font-medium text-ink-secondary mb-1">
+						Schema Class Name
+					</label>
+					<input
+						id="rat-schema-name"
+						name="schema_name"
+						type="text"
+						value={ vm.SchemaName }
+						required
+						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+					/>
+				</div>
+				<div>
+					<label for="rat-table-name" class="block text-[11px] font-medium text-ink-secondary mb-1">
+						Target DuckDB Table (rationalized.*)
+					</label>
+					<input
+						id="rat-table-name"
+						name="table_name"
+						type="text"
+						value={ vm.TableName }
+						placeholder="e.g. invoices_q4"
+						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+					/>
+				</div>
+			</div>
+
+			<div class="space-y-2">
+				<div class="flex items-center justify-between">
+					<span class="text-[11px] font-medium text-ink-secondary">
+						Schema Fields (mark Key fields to fold and deduplicate across pages)
+					</span>
+					<button
+						type="button"
+						data-action="add-rat-field"
+						class="text-[11px] font-medium text-accent hover:underline cursor-pointer"
+					>
+						+ Add Field
+					</button>
+				</div>
+				<div class="overflow-x-auto border border-subtle rounded-md studio-scroll">
+					<table class="w-full min-w-[34rem] text-left border-collapse text-xs">
+						<thead>
+							<tr class="border-b border-subtle bg-elevated/50 text-[10px] uppercase tracking-wider text-ink-muted">
+								<th class="px-2 py-1.5 min-w-32">Field Name</th>
+								<th class="px-2 py-1.5 w-24">Type</th>
+								<th class="px-2 py-1.5 w-18">Req</th>
+								<th class="px-2 py-1.5 w-18">Key</th>
+								<th class="px-2 py-1.5 min-w-36">Description</th>
+								<th class="px-2 py-1.5 w-8"></th>
+							</tr>
+						</thead>
+						<tbody id="rat-fields-list">
+							for _, f := range vm.Fields {
+								@ratFieldRow(f)
+							}
+						</tbody>
+					</table>
+				</div>
+				<template id="rat-field-template">
+					@ratFieldRow(worker.SchemaField{Name: "", FieldType: "str", Required: true, IsKey: false, Description: ""})
+				</template>
+			</div>
+
+			<div>
+				<label for="rat-prompt" class="block text-[11px] font-medium text-ink-secondary mb-1">
+					Extraction Instructions (Prompt)
+				</label>
+				<textarea
+					id="rat-prompt"
+					name="prompt"
+					rows="3"
+					required
+					class="w-full rounded-md border border-subtle bg-canvas px-3 py-2 text-xs text-ink focus:outline-none focus:border-emerald-500 resize-y"
+				>{ vm.Prompt }</textarea>
+			</div>
+
+			<div class="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-subtle">
+				<div>
+					<label for="rat-provider" class="block text-[11px] font-medium text-ink-secondary mb-1">
+						Primary Provider
+					</label>
+					<select
+						id="rat-provider"
+						name="provider"
+						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus:outline-none focus:border-emerald-500"
+					>
+						<option value="gemini" selected?={ vm.Provider == "" || vm.Provider == "gemini" }>
+							Gemini { envBadgeText(ProviderConfigured(vm.Providers, "gemini")) }
+						</option>
+						<option value="anthropic" selected?={ vm.Provider == "anthropic" }>
+							Anthropic { envBadgeText(ProviderConfigured(vm.Providers, "anthropic")) }
+						</option>
+						<option value="openai" selected?={ vm.Provider == "openai" }>
+							OpenAI { envBadgeText(ProviderConfigured(vm.Providers, "openai")) }
+						</option>
+						<option value="ollama" selected?={ vm.Provider == "ollama" }>
+							Local Ollama (localhost)
+						</option>
+					</select>
+				</div>
+				<div>
+					<label for="rat-model" class="block text-[11px] font-medium text-ink-secondary mb-1">
+						Model Name (blank = default)
+					</label>
+					<input
+						id="rat-model"
+						name="model"
+						type="text"
+						value={ vm.Model }
+						placeholder="gemini-2.5-flash / llama3.2"
+						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+					/>
+				</div>
+				<div>
+					<label for="rat-api-key" class="block text-[11px] font-medium text-ink-secondary mb-1">
+						API Key (optional if env set)
+					</label>
+					<input
+						id="rat-api-key"
+						name="api_key"
+						type="password"
+						autocomplete="off"
+						placeholder="Uses server env if blank"
+						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+					/>
+				</div>
+				<div>
+					<label for="rat-base-url" class="block text-[11px] font-medium text-ink-secondary mb-1">
+						Ollama URL (optional)
+					</label>
+					<input
+						id="rat-base-url"
+						name="base_url"
+						type="text"
+						placeholder="http://127.0.0.1:11434/v1"
+						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+					/>
+				</div>
+			</div>
+
+			<details class="rounded-md border border-subtle bg-elevated/30 p-3">
+				<summary class="text-xs font-medium text-ink cursor-pointer select-none">
+					Multi-Model Consensus (Optional 2nd Provider, enables min_families=2 verification)
+				</summary>
+				<div class="mt-3 grid grid-cols-1 md:grid-cols-4 gap-3">
+					<div>
+						<label for="rat-provider-2" class="block text-[11px] text-ink-secondary mb-1">Secondary Provider</label>
+						<select
+							id="rat-provider-2"
+							name="secondary_provider"
+							class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink"
+						>
+							<option value="">None (Single model)</option>
+							<option value="gemini">Gemini</option>
+							<option value="anthropic">Anthropic</option>
+							<option value="openai">OpenAI</option>
+							<option value="ollama">Local Ollama</option>
+						</select>
+					</div>
+					<div>
+						<label for="rat-model-2" class="block text-[11px] text-ink-secondary mb-1">Secondary Model</label>
+						<input
+							id="rat-model-2"
+							name="secondary_model"
+							type="text"
+							placeholder="claude-sonnet-4-20250514"
+							class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink"
+						/>
+					</div>
+					<div>
+						<label for="rat-key-2" class="block text-[11px] text-ink-secondary mb-1">Secondary API Key</label>
+						<input
+							id="rat-key-2"
+							name="secondary_api_key"
+							type="password"
+							autocomplete="off"
+							placeholder="Uses server env if blank"
+							class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink"
+						/>
+					</div>
+					<div>
+						<label for="rat-url-2" class="block text-[11px] text-ink-secondary mb-1">Secondary Ollama URL</label>
+						<input
+							id="rat-url-2"
+							name="secondary_base_url"
+							type="text"
+							placeholder="http://127.0.0.1:11434/v1"
+							class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink"
+						/>
+					</div>
+				</div>
+			</details>
+
+			<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+				<div class="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
+					<label class="inline-flex items-center gap-1.5 cursor-pointer">
+						<input type="checkbox" name="multimodal" value="true" checked class="rounded"/>
+						<span>Multimodal (send page images)</span>
+					</label>
+					<label class="inline-flex items-center gap-1.5 cursor-pointer">
+						<input type="checkbox" name="include_disputed" value="true" class="rounded"/>
+						<span>Include disputed records in DuckDB table</span>
+					</label>
+				</div>
+				<div class="flex items-center gap-3">
+					<span id="rat-spinner" class="htmx-indicator text-xs text-accent font-medium">
+						Rationalizing document...
+					</span>
+					<button
+						type="submit"
+						class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+					>
+						Run Rationalization
+					</button>
+				</div>
+			</div>
+		</form>
+
+		<div id="pdf-rationalize-results">
+			if vm.RationalizeError != "" {
+				@PDFRationalizeError(vm.RationalizeError)
+			} else if vm.Active.LastRationalize != nil {
+				@PDFRationalizeResults(vm.Active.DocID, *vm.Active.LastRationalize)
+			}
+		</div>
+	</div>
+}
+
+func envBadgeText(configured bool) string {
+	if configured {
+		return "(env ready)"
+	}
+	return "(key needed)"
+}
+
+templ ratFieldRow(f worker.SchemaField) {
+	<tr data-rat-field class="border-b border-subtle/60">
+		<td class="p-1.5">
+			<input
+				type="text"
+				name="field_name"
+				value={ f.Name }
+				placeholder="field_name"
+				required
+				class="w-full rounded border border-subtle bg-canvas px-2 py-1 text-xs font-mono-code text-ink"
+			/>
+		</td>
+		<td class="p-1.5">
+			<select name="field_type" class="w-full rounded border border-subtle bg-canvas px-1.5 py-1 text-xs font-mono-code text-ink">
+				<option value="str" selected?={ f.FieldType == "" || f.FieldType == "str" }>str</option>
+				<option value="int" selected?={ f.FieldType == "int" }>int</option>
+				<option value="float" selected?={ f.FieldType == "float" }>float</option>
+				<option value="bool" selected?={ f.FieldType == "bool" }>bool</option>
+				<option value="date" selected?={ f.FieldType == "date" }>date</option>
+				<option value="list_str" selected?={ f.FieldType == "list_str" }>list[str]</option>
+			</select>
+		</td>
+		<td class="p-1.5">
+			<select name="field_required" class="w-full rounded border border-subtle bg-canvas px-1.5 py-1 text-xs text-ink">
+				<option value="true" selected?={ f.Required }>Req</option>
+				<option value="false" selected?={ !f.Required }>Opt</option>
+			</select>
+		</td>
+		<td class="p-1.5">
+			<select name="field_is_key" class="w-full rounded border border-subtle bg-canvas px-1.5 py-1 text-xs text-ink">
+				<option value="false" selected?={ !f.IsKey }>No</option>
+				<option value="true" selected?={ f.IsKey }>Key</option>
+			</select>
+		</td>
+		<td class="p-1.5">
+			<input
+				type="text"
+				name="field_description"
+				value={ f.Description }
+				placeholder="Optional extraction hint"
+				class="w-full rounded border border-subtle bg-canvas px-2 py-1 text-xs text-ink"
+			/>
+		</td>
+		<td class="p-1.5 text-center">
+			<button
+				type="button"
+				data-action="remove-rat-field"
+				class="p-1 rounded text-ink-muted hover:text-danger hover:bg-surface-hover cursor-pointer"
+				aria-label="Remove schema field"
+			>
+				×
+			</button>
+		</td>
+	</tr>
+}
+
+templ PDFRationalizeError(msg string) {
+	<div class="px-3.5 py-2.5 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-danger">
+		{ msg }
+	</div>
+}
+
+templ PDFRationalizeResults(docID string, res worker.RationalizeResult) {
+	<div id="rat-results-card" class="rounded-lg border border-subtle bg-panel overflow-hidden space-y-0">
+		<div class="px-4 py-2.5 border-b border-subtle bg-elevated/50 flex flex-wrap items-center justify-between gap-2">
+			<div class="flex flex-wrap items-center gap-2 text-xs">
+				<span class="font-semibold text-ink">{ res.SchemaName }</span>
+				<span class="px-2 py-0.5 rounded font-mono-code text-[11px] bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+					{ fmt.Sprintf("%d", res.RecordCount) } clean
+				</span>
+				if res.NeedsReviewCount > 0 {
+					<span class="px-2 py-0.5 rounded font-mono-code text-[11px] bg-amber-500/15 text-amber-500 border border-amber-500/30">
+						{ fmt.Sprintf("%d", res.NeedsReviewCount) } review
+					</span>
+				}
+				if res.QuarantinedCount > 0 {
+					<span class="px-2 py-0.5 rounded font-mono-code text-[11px] bg-red-500/15 text-danger border border-red-500/30">
+						{ fmt.Sprintf("%d", res.QuarantinedCount) } quarantined
+					</span>
+				}
+				<span class="text-[11px] text-ink-muted font-mono-code">
+					{ FormatTokenSummary(res.Telemetry) }
+				</span>
+			</div>
+			<div class="flex flex-wrap items-center gap-1.5">
+				<div class="inline-flex items-center p-0.5 rounded-md bg-canvas border border-subtle">
+					<button
+						type="button"
+						data-action="switch-rat-output"
+						data-rat-target="table"
+						class="px-2 py-0.5 rounded text-[11px] font-medium bg-accent-soft text-accent border border-emerald-500/30 cursor-pointer"
+					>
+						Table
+					</button>
+					<button
+						type="button"
+						data-action="switch-rat-output"
+						data-rat-target="json"
+						class="px-2 py-0.5 rounded text-[11px] font-medium text-ink-secondary hover:text-ink border border-transparent cursor-pointer"
+					>
+						JSON
+					</button>
+				</div>
+				<button
+					type="button"
+					data-action="copy-target"
+					data-target="rat-output-json-pre"
+					class="px-2 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+				>
+					Copy JSON
+				</button>
+				if res.Dataset != nil {
+					<button
+						type="button"
+						hx-get={ "/pdf/" + docID + "/open-sql?table=" + res.Dataset.ShortTable }
+						hx-target="#workspace-main"
+						hx-swap="outerHTML"
+						class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+					>
+						Query { res.Dataset.ShortTable } in SQL →
+					</button>
+				}
+			</div>
+		</div>
+
+		<div data-rat-out-pane="table">
+			if len(res.Items) == 0 {
+				<div class="p-6 text-center text-xs text-ink-secondary">
+					No records were extracted for this schema and prompt.
+				</div>
+			} else {
+				<div class="overflow-x-auto studio-scroll">
+					<table class="w-full text-left border-collapse text-xs">
+						<thead>
+							<tr class="border-b border-subtle bg-elevated/40 text-[11px] text-ink-secondary">
+								<th class="px-3 py-2 font-mono-code">Status</th>
+								for _, fn := range res.FieldNames {
+									<th class="px-3 py-2 font-mono-code whitespace-nowrap">{ fn }</th>
+								}
+								<th class="px-3 py-2 font-mono-code">Grounding &amp; Provenance</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, item := range res.Items {
+								<tr class="border-b border-subtle/60 hover:bg-surface-hover/40 align-top">
+									<td class="px-3 py-2 whitespace-nowrap">
+										<span class={ "px-1.5 py-0.5 rounded text-[10px] font-mono-code border " + StatusBadgeClass(item.Status) }>
+											{ item.Status }
+										</span>
+									</td>
+									for _, fn := range res.FieldNames {
+										<td class="px-3 py-2 text-ink max-w-xs break-words">
+											@ratCellValue(item.Record, fn)
+										</td>
+									}
+									<td class="px-3 py-2 min-w-52">
+										<div class="flex flex-wrap items-center gap-1 mb-1">
+											for _, pg := range UniquePages(item.Sources) {
+												<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-elevated border border-subtle text-ink-secondary">
+													p.{ fmt.Sprintf("%d", pg) }
+												</span>
+											}
+											if len(item.DisputedFields) > 0 {
+												<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-amber-500/15 text-amber-500 border border-amber-500/30">
+													disputed: { strings.Join(item.DisputedFields, ", ") }
+												</span>
+											}
+										</div>
+										if len(item.GroundingQuotes) > 0 || len(item.Sources) > 0 {
+											<details class="text-[11px] text-ink-secondary">
+												<summary class="cursor-pointer hover:text-ink">
+													Citations ({ fmt.Sprintf("%d", len(item.Sources)) } el)
+												</summary>
+												<div class="mt-1 space-y-1 pl-2 border-l border-subtle">
+													for _, q := range item.GroundingQuotes {
+														<div class="italic text-ink-secondary">"{ q }"</div>
+													}
+													for _, s := range item.Sources {
+														<div class="font-mono-code text-[10px] text-ink-muted">
+															p.{ fmt.Sprintf("%d", s.PageNumber) } · { s.ElementID }
+														</div>
+													}
+												</div>
+											</details>
+										}
+									</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				</div>
+			}
+		</div>
+
+		<div data-rat-out-pane="json" hidden class="p-3 bg-canvas/50">
+			<pre id="rat-output-json-pre" class="p-3 rounded-lg border border-subtle bg-panel text-[11px] leading-relaxed font-mono-code text-ink whitespace-pre-wrap break-words overflow-x-auto">{ FormatRationalizeJSON(res) }</pre>
+		</div>
+
+		if len(res.Quarantined) > 0 || len(res.FailedUnits) > 0 || len(res.SkippedUnits) > 0 {
+			<details class="border-t border-subtle bg-elevated/30 px-4 py-2.5 text-xs">
+				<summary class="font-medium text-ink-secondary cursor-pointer">
+					Diagnostics: { fmt.Sprintf("%d quarantined · %d failed · %d skipped", len(res.Quarantined), len(res.FailedUnits), len(res.SkippedUnits)) }
+				</summary>
+				<div class="mt-2 space-y-2 text-[11px] font-mono-code">
+					for _, q := range res.Quarantined {
+						<div class="p-2 rounded bg-red-500/10 text-danger">
+							[quarantined] { q.ModelID } / { q.UnitID } ({ q.Reason }): { q.ErrorMessage }
+						</div>
+					}
+					for _, f := range res.FailedUnits {
+						<div class="p-2 rounded bg-red-500/10 text-danger">
+							[failed] { f.ModelID } / { f.UnitID }: { f.Error }
+						</div>
+					}
+					for _, s := range res.SkippedUnits {
+						<div class="p-2 rounded bg-amber-500/10 text-amber-500">
+							[skipped] { s.UnitID }: { s.Reason }
+						</div>
+					}
+				</div>
+			</details>
+		}
+	</div>
+}
+
+templ ratCellValue(rec map[string]any, key string) {
+	if rec == nil {
+		<span class="text-ink-muted italic">NULL</span>
+	} else {
+		if text, isNull := FormatCell(rec[key]); isNull {
+			<span class="text-ink-muted italic">NULL</span>
+		} else {
+			<span>{ text }</span>
+		}
+	}
+}

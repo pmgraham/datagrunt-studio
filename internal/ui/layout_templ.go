@@ -54,38 +54,75 @@ func StudioPage(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "\"><meta name=\"htmx-config\" content='{\"includeIndicatorStyles\":false,\"allowEval\":false}'><link rel=\"stylesheet\" href=\"/static/app.css\"><script src=\"/static/htmx.min.js\" defer></script><script src=\"/static/app.js\" defer></script></head><body class=\"bg-canvas text-ink overflow-hidden select-none\"><header class=\"h-11 px-3.5 bg-panel border-b border-subtle flex items-center justify-between gap-3\"><div class=\"flex items-center gap-2.5 min-w-0\"><div class=\"w-6 h-6 rounded-md bg-accent flex items-center justify-center text-white shrink-0 shadow-xs\" aria-hidden=\"true\"><svg viewBox=\"0 0 20 20\" fill=\"none\" class=\"w-3.5 h-3.5\"><rect x=\"2.5\" y=\"3\" width=\"15\" height=\"3.5\" rx=\"1\" fill=\"currentColor\"></rect> <rect x=\"2.5\" y=\"8.25\" width=\"9.5\" height=\"3.5\" rx=\"1\" fill=\"currentColor\" opacity=\"0.85\"></rect> <rect x=\"2.5\" y=\"13.5\" width=\"13\" height=\"3.5\" rx=\"1\" fill=\"currentColor\" opacity=\"0.65\"></rect></svg></div><span class=\"font-semibold text-sm tracking-tight text-ink truncate\">Datagrunt Studio</span> ")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "\"><meta name=\"htmx-config\" content='{\"includeIndicatorStyles\":false,\"allowEval\":false}'><link rel=\"stylesheet\" href=\"")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		var templ_7745c5c3_Var4 string
+		templ_7745c5c3_Var4, templ_7745c5c3_Err = templruntime.NewAttributeExpression("/static/app.css?v=" + AssetVersion()).ResolveURL(ctx)
+		if templ_7745c5c3_Err != nil {
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 16, Col: 70}
+		}
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var4)
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "\"><script src=\"/static/htmx.min.js\" defer></script><script src=\"")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		var templ_7745c5c3_Var5 string
+		templ_7745c5c3_Var5, templ_7745c5c3_Err = templruntime.NewAttributeExpression("/static/app.js?v=" + AssetVersion()).ResolveURL(ctx)
+		if templ_7745c5c3_Err != nil {
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 18, Col: 53}
+		}
+		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var5)
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "\" defer></script></head><body class=\"bg-canvas text-ink overflow-hidden select-none\"><header class=\"h-11 px-3.5 bg-panel border-b border-subtle flex items-center justify-between gap-3\"><div class=\"flex items-center gap-2.5 min-w-0\"><div class=\"w-6 h-6 rounded-md bg-accent flex items-center justify-center text-white shrink-0 shadow-xs\" aria-hidden=\"true\"><svg viewBox=\"0 0 20 20\" fill=\"none\" class=\"w-3.5 h-3.5\"><rect x=\"2.5\" y=\"3\" width=\"15\" height=\"3.5\" rx=\"1\" fill=\"currentColor\"></rect> <rect x=\"2.5\" y=\"8.25\" width=\"9.5\" height=\"3.5\" rx=\"1\" fill=\"currentColor\" opacity=\"0.85\"></rect> <rect x=\"2.5\" y=\"13.5\" width=\"13\" height=\"3.5\" rx=\"1\" fill=\"currentColor\" opacity=\"0.65\"></rect></svg></div><span class=\"font-semibold text-sm tracking-tight text-ink truncate\">Datagrunt Studio</span> ")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		if vm.DatagruntVersion != "" {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 4, "<span class=\"hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono-code bg-elevated text-ink-secondary border border-subtle\">v")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, "<span class=\"hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono-code bg-elevated text-ink-secondary border border-subtle\">v")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			var templ_7745c5c3_Var4 string
-			templ_7745c5c3_Var4, templ_7745c5c3_Err = templ.JoinStringErrs(vm.DatagruntVersion)
+			var templ_7745c5c3_Var6 string
+			templ_7745c5c3_Var6, templ_7745c5c3_Err = templ.JoinStringErrs(vm.DatagruntVersion)
 			if templ_7745c5c3_Err != nil {
 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 33, Col: 29}
 			}
-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var4))
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var6))
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 5, "</span>")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 7, "</span>")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, "</div><div class=\"flex items-center gap-2\"><span class=\"hidden md:inline-flex items-center gap-1.5 text-[11px] text-ink-secondary px-2 py-1 rounded-md bg-elevated border border-subtle\"><span class=\"w-1.5 h-1.5 rounded-full bg-emerald-500\" aria-hidden=\"true\"></span> DuckDB + Datagrunt</span> <button type=\"button\" data-action=\"open-import\" class=\"inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-3.5 h-3.5\" aria-hidden=\"true\"><path d=\"M8 3v10M3 8h10\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"></path></svg> Import</button> <button type=\"button\" hx-post=\"/session/reset\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer\" title=\"Reset session to bundled sample datasets\">Reset</button> <button type=\"button\" data-action=\"toggle-theme\" class=\"inline-flex items-center justify-center w-8 h-8 rounded-md text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer\" aria-label=\"Toggle color theme\"><span class=\"theme-icon-light items-center\" aria-hidden=\"true\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-3.5 h-3.5\"><circle cx=\"8\" cy=\"8\" r=\"3\" stroke=\"currentColor\" stroke-width=\"1.5\"></circle> <path d=\"M8 1.5v1.75M8 12.75v1.75M1.5 8h1.75M12.75 8h1.75M3.4 3.4l1.25 1.25M11.35 11.35l1.25 1.25M12.6 3.4l-1.25 1.25M4.65 11.35L3.4 12.6\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\"></path></svg></span> <span class=\"theme-icon-dark items-center\" aria-hidden=\"true\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-3.5 h-3.5\"><path d=\"M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"></path></svg></span></button></div></header>")
+		templ_7745c5c3_Err = WorkspaceModeNav(vm.WorkspaceMode, false).Render(ctx, templ_7745c5c3_Buffer)
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = WorkspaceMain(vm).Render(ctx, templ_7745c5c3_Buffer)
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 8, "</div><div class=\"flex items-center gap-2\"><span class=\"hidden lg:inline-flex items-center gap-1.5 text-[11px] text-ink-secondary px-2 py-1 rounded-md bg-elevated border border-subtle\"><span class=\"w-1.5 h-1.5 rounded-full bg-emerald-500\" aria-hidden=\"true\"></span> DuckDB + Datagrunt</span> <button type=\"button\" data-action=\"open-import\" class=\"inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-3.5 h-3.5\" aria-hidden=\"true\"><path d=\"M8 3v10M3 8h10\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"></path></svg> Import</button> <button type=\"button\" hx-post=\"/session/reset\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer\" title=\"Reset session to bundled sample datasets\">Reset</button> <button type=\"button\" data-action=\"toggle-theme\" class=\"inline-flex items-center justify-center w-8 h-8 rounded-md text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer\" aria-label=\"Toggle color theme\"><span class=\"theme-icon-light items-center\" aria-hidden=\"true\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-3.5 h-3.5\"><circle cx=\"8\" cy=\"8\" r=\"3\" stroke=\"currentColor\" stroke-width=\"1.5\"></circle> <path d=\"M8 1.5v1.75M8 12.75v1.75M1.5 8h1.75M12.75 8h1.75M3.4 3.4l1.25 1.25M11.35 11.35l1.25 1.25M12.6 3.4l-1.25 1.25M4.65 11.35L3.4 12.6\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\"></path></svg></span> <span class=\"theme-icon-dark items-center\" aria-hidden=\"true\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-3.5 h-3.5\"><path d=\"M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1Z\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"></path></svg></span></button></div></header>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 7, "<dialog id=\"import-dialog\" class=\"studio-dialog\" closedby=\"any\" aria-labelledby=\"import-dialog-title\"><div class=\"flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated\"><div><h2 id=\"import-dialog-title\" class=\"text-sm font-semibold text-ink\">Import Tabular Files</h2><p class=\"text-[11px] text-ink-secondary\">CSV, TSV, Excel (.xlsx/.xls), or Parquet — loaded losslessly by Datagrunt</p></div><button type=\"button\" data-action=\"close-import\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close import dialog\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div><div id=\"import-dialog-body\" class=\"p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll\">")
+		if vm.WorkspaceMode == "pdf" {
+			templ_7745c5c3_Err = PDFWorkspace(vm.PDF).Render(ctx, templ_7745c5c3_Buffer)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+		} else {
+			templ_7745c5c3_Err = WorkspaceMain(vm).Render(ctx, templ_7745c5c3_Buffer)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 9, "<dialog id=\"import-dialog\" class=\"studio-dialog\" closedby=\"any\" aria-labelledby=\"import-dialog-title\"><div class=\"flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated\"><div><h2 id=\"import-dialog-title\" class=\"text-sm font-semibold text-ink\">Import Tabular Files</h2><p class=\"text-[11px] text-ink-secondary\">CSV, TSV, Excel (.xlsx/.xls), or Parquet — loaded losslessly by Datagrunt</p></div><button type=\"button\" data-action=\"close-import\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close import dialog\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div><div id=\"import-dialog-body\" class=\"p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -93,7 +130,128 @@ func StudioPage(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 8, "</div></dialog><div id=\"toast-stack\" class=\"fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none\" aria-live=\"polite\"></div></body></html>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "</div></dialog><div id=\"toast-stack\" class=\"fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none\" aria-live=\"polite\"></div><dialog id=\"pdf-image-lightbox\" class=\"studio-dialog max-w-5xl w-[min(92vw,68rem)]\" closedby=\"any\" aria-labelledby=\"lightbox-title\"><div class=\"flex items-center justify-between px-4 py-2.5 border-b border-subtle bg-elevated gap-3\"><h2 id=\"lightbox-title\" class=\"text-xs font-semibold text-ink font-mono-code truncate\">Image Preview</h2><div class=\"flex items-center gap-2 shrink-0\"><a id=\"lightbox-download\" href=\"#\" download class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors\">Download PNG</a> <button type=\"button\" data-action=\"close-lightbox\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close image preview\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div></div><div class=\"p-4 bg-canvas flex items-center justify-center max-h-[calc(100dvh-7rem)] overflow-auto studio-scroll\"><img id=\"lightbox-img\" src=\"\" alt=\"\" class=\"max-w-full max-h-[calc(100dvh-9rem)] w-auto rounded border border-subtle shadow-lg bg-white\"></div></dialog></body></html>")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		return nil
+	})
+}
+
+func WorkspaceModeNav(mode string, oob bool) templ.Component {
+	return templruntime.GeneratedTemplate(func(templ_7745c5c3_Input templruntime.GeneratedComponentInput) (templ_7745c5c3_Err error) {
+		templ_7745c5c3_W, ctx := templ_7745c5c3_Input.Writer, templ_7745c5c3_Input.Context
+		if templ_7745c5c3_CtxErr := ctx.Err(); templ_7745c5c3_CtxErr != nil {
+			return templ_7745c5c3_CtxErr
+		}
+		templ_7745c5c3_Buffer, templ_7745c5c3_IsBuffer := templruntime.GetBuffer(templ_7745c5c3_W)
+		if !templ_7745c5c3_IsBuffer {
+			defer func() {
+				templ_7745c5c3_BufErr := templruntime.ReleaseBuffer(templ_7745c5c3_Buffer)
+				if templ_7745c5c3_Err == nil {
+					templ_7745c5c3_Err = templ_7745c5c3_BufErr
+				}
+			}()
+		}
+		ctx = templ.InitializeContext(ctx)
+		ctx = templ.ClearChildren(ctx)
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, "<nav id=\"workspace-mode-nav\"")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		if oob {
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, " hx-swap-oob=\"outerHTML\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, " class=\"ml-2 inline-flex items-center p-0.5 rounded-md bg-elevated border border-subtle\" aria-label=\"Workspace mode\">")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		{
+			templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
+			templ_7745c5c3_Buffer := templ.GetBuffer()
+			var templ_7745c5c3_ElementScripts []templ.ComponentScript
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "<button type=\"button\" hx-get=\"/workspace/tabular\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			var templ_7745c5c3_Var8 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer",
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode != "pdf"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode == "pdf"),
+			}
+			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var8...)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			var templ_7745c5c3_Var9 string
+			templ_7745c5c3_Var9, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var8).String()).Resolve(ctx)
+			if templ_7745c5c3_Err != nil {
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 1, Col: 0}
+			}
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var9)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = templ.RenderScriptItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_ElementScripts...)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteTo(templ_7745c5c3_ElementWriter)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ.ReleaseBuffer(templ_7745c5c3_Buffer)
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, ">Tabular SQL</button> ")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		{
+			templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
+			templ_7745c5c3_Buffer := templ.GetBuffer()
+			var templ_7745c5c3_ElementScripts []templ.ComponentScript
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "<button type=\"button\" hx-get=\"/workspace/pdf\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			var templ_7745c5c3_Var10 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1",
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode == "pdf"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode != "pdf"),
+			}
+			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var10...)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			var templ_7745c5c3_Var11 string
+			templ_7745c5c3_Var11, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var10).String()).Resolve(ctx)
+			if templ_7745c5c3_Err != nil {
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 1, Col: 0}
+			}
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var11)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, "\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = templ.RenderScriptItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_ElementScripts...)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteTo(templ_7745c5c3_ElementWriter)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ.ReleaseBuffer(templ_7745c5c3_Buffer)
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "><span>PDF Studio</span></button></nav>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -118,7 +276,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		}
 		ctx = templ.InitializeContext(ctx)
 		ctx = templ.ClearChildren(ctx)
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 9, "<main id=\"workspace-main\" class=\"h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 20, "<main id=\"workspace-main\" class=\"h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -126,7 +284,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "<section class=\"flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas\"><div id=\"workbench-pane\" class=\"shrink-0 border-b border-subtle bg-panel\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 21, "<section class=\"flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas\"><div id=\"workbench-pane\" class=\"shrink-0 border-b border-subtle bg-panel\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -134,7 +292,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, "</div><div id=\"results-pane\" class=\"flex-1 min-h-0 flex flex-col overflow-hidden\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 22, "</div><div id=\"results-pane\" class=\"flex-1 min-h-0 flex flex-col overflow-hidden\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -142,7 +300,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, "</div></section></main>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 23, "</div></section></main>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

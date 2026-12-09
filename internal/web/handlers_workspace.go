@@ -50,7 +50,7 @@ func (s *Server) handleSessionReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setToastTrigger(w, "Session reset to sample datasets", "info", nil)
-	s.render(w, r, http.StatusOK, ui.WorkspaceMain(vm))
+	s.render(w, r, http.StatusOK, ui.WorkspaceMain(vm), ui.WorkspaceModeNav("tabular", true))
 }
 
 func (s *Server) handleWorkbenchTab(w http.ResponseWriter, r *http.Request) {

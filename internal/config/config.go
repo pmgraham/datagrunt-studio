@@ -17,6 +17,7 @@ const (
 	DefaultMaxUploadMB    = 100
 	DefaultQueryTimeout   = 30 * time.Second
 	DefaultIngestTimeout  = 120 * time.Second
+	DefaultPDFTimeout     = 180 * time.Second
 	DefaultStartupTimeout = 20 * time.Second
 )
 
@@ -33,6 +34,7 @@ type Config struct {
 	MaxUploadBytes   int64
 	QueryTimeout     time.Duration
 	IngestTimeout    time.Duration
+	PDFTimeout       time.Duration
 	StartupTimeout   time.Duration
 }
 
@@ -124,6 +126,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	pdfTimeoutSec, err := envInt("STUDIO_PDF_TIMEOUT", int(DefaultPDFTimeout/time.Second), 10, 600)
+	if err != nil {
+		return Config{}, err
+	}
 
 	workerDir := envOr("STUDIO_WORKER_DIR", "worker")
 	if abs, err := filepath.Abs(workerDir); err == nil {
@@ -146,6 +152,7 @@ func Load() (Config, error) {
 		MaxUploadBytes:   int64(maxUploadMB) * 1024 * 1024,
 		QueryTimeout:     DefaultQueryTimeout,
 		IngestTimeout:    DefaultIngestTimeout,
+		PDFTimeout:       time.Duration(pdfTimeoutSec) * time.Second,
 		StartupTimeout:   DefaultStartupTimeout,
 	}, nil
 }

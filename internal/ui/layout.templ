@@ -13,9 +13,9 @@ templ StudioPage(vm PageVM) {
 			<script nonce={ security.Nonce(ctx) }>try{var s=localStorage.getItem("color-scheme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s;}catch(e){}</script>
 			<meta name="csrf-token" content={ security.CSRFToken(ctx) }/>
 			<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'/>
-			<link rel="stylesheet" href="/static/app.css"/>
+			<link rel="stylesheet" href={ "/static/app.css?v=" + AssetVersion() }/>
 			<script src="/static/htmx.min.js" defer></script>
-			<script src="/static/app.js" defer></script>
+			<script src={ "/static/app.js?v=" + AssetVersion() } defer></script>
 		</head>
 		<body class="bg-canvas text-ink overflow-hidden select-none">
 			<header class="h-11 px-3.5 bg-panel border-b border-subtle flex items-center justify-between gap-3">
@@ -33,9 +33,10 @@ templ StudioPage(vm PageVM) {
 							v{ vm.DatagruntVersion }
 						</span>
 					}
+					@WorkspaceModeNav(vm.WorkspaceMode, false)
 				</div>
 				<div class="flex items-center gap-2">
-					<span class="hidden md:inline-flex items-center gap-1.5 text-[11px] text-ink-secondary px-2 py-1 rounded-md bg-elevated border border-subtle">
+					<span class="hidden lg:inline-flex items-center gap-1.5 text-[11px] text-ink-secondary px-2 py-1 rounded-md bg-elevated border border-subtle">
 						<span class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
 						DuckDB + Datagrunt
 					</span>
@@ -80,7 +81,11 @@ templ StudioPage(vm PageVM) {
 				</div>
 			</header>
 
-			@WorkspaceMain(vm)
+			if vm.WorkspaceMode == "pdf" {
+				@PDFWorkspace(vm.PDF)
+			} else {
+				@WorkspaceMain(vm)
+			}
 
 			<dialog id="import-dialog" class="studio-dialog" closedby="any" aria-labelledby="import-dialog-title">
 				<div class="flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated">
@@ -105,8 +110,75 @@ templ StudioPage(vm PageVM) {
 			</dialog>
 
 			<div id="toast-stack" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none" aria-live="polite"></div>
+
+			<dialog id="pdf-image-lightbox" class="studio-dialog max-w-5xl w-[min(92vw,68rem)]" closedby="any" aria-labelledby="lightbox-title">
+				<div class="flex items-center justify-between px-4 py-2.5 border-b border-subtle bg-elevated gap-3">
+					<h2 id="lightbox-title" class="text-xs font-semibold text-ink font-mono-code truncate">Image Preview</h2>
+					<div class="flex items-center gap-2 shrink-0">
+						<a
+							id="lightbox-download"
+							href="#"
+							download
+							class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors"
+						>
+							Download PNG
+						</a>
+						<button
+							type="button"
+							data-action="close-lightbox"
+							class="w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer"
+							aria-label="Close image preview"
+						>
+							<svg viewBox="0 0 16 16" fill="none" class="w-4 h-4" aria-hidden="true">
+								<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path>
+							</svg>
+						</button>
+					</div>
+				</div>
+				<div class="p-4 bg-canvas flex items-center justify-center max-h-[calc(100dvh-7rem)] overflow-auto studio-scroll">
+					<img id="lightbox-img" src="" alt="" class="max-w-full max-h-[calc(100dvh-9rem)] w-auto rounded border border-subtle shadow-lg bg-white"/>
+				</div>
+			</dialog>
 		</body>
 	</html>
+}
+
+templ WorkspaceModeNav(mode string, oob bool) {
+	<nav
+		id="workspace-mode-nav"
+		if oob {
+			hx-swap-oob="outerHTML"
+		}
+		class="ml-2 inline-flex items-center p-0.5 rounded-md bg-elevated border border-subtle"
+		aria-label="Workspace mode"
+	>
+		<button
+			type="button"
+			hx-get="/workspace/tabular"
+			hx-target="#workspace-main"
+			hx-swap="outerHTML"
+			class={
+				"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer",
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode != "pdf"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode == "pdf"),
+			}
+		>
+			Tabular SQL
+		</button>
+		<button
+			type="button"
+			hx-get="/workspace/pdf"
+			hx-target="#workspace-main"
+			hx-swap="outerHTML"
+			class={
+				"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1",
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode == "pdf"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode != "pdf"),
+			}
+		>
+			<span>PDF Studio</span>
+		</button>
+	</nav>
 }
 
 templ WorkspaceMain(vm PageVM) {

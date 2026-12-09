@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/a-h/templ"
 	"github.com/pmgraham/datagrunt-studio/internal/config"
@@ -16,7 +17,10 @@ import (
 	"github.com/pmgraham/datagrunt-studio/internal/worker"
 )
 
-const defaultPageSize = 50
+const (
+	defaultPageSize         = 50
+	configDefaultPDFTimeout = 180 * time.Second
+)
 
 // Server wires HTTP routes, security middleware, and the managed Python worker client.
 type Server struct {
@@ -56,6 +60,18 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Se
 	mux.HandleFunc("POST /query/join", s.handleRunJoin)
 	mux.HandleFunc("POST /query/page", s.handlePageQuery)
 	mux.HandleFunc("POST /export", s.handleExport)
+
+	mux.HandleFunc("GET /workspace/tabular", s.handleWorkspaceTabular)
+	mux.HandleFunc("GET /workspace/pdf", s.handleWorkspacePDF)
+	mux.HandleFunc("POST /pdf/extract", s.handleExtractPDF)
+	mux.HandleFunc("GET /pdf/{id}/select", s.handleSelectPDF)
+	mux.HandleFunc("DELETE /pdf/{id}", s.handleDeletePDF)
+	mux.HandleFunc("GET /pdf/{id}/page/{num}", s.handlePDFPageImage)
+	mux.HandleFunc("GET /pdf/{id}/figure/{name}", s.handlePDFFigureImage)
+	mux.HandleFunc("POST /pdf/{id}/tables/{idx}/ingest", s.handleIngestPDFTable)
+	mux.HandleFunc("GET /pdf/{id}/export", s.handleExportPDF)
+	mux.HandleFunc("POST /pdf/{id}/rationalize", s.handleRationalizePDF)
+	mux.HandleFunc("GET /pdf/{id}/open-sql", s.handleOpenPDFTableInSQL)
 
 	limiter := security.NewRateLimiter(30, 80)
 	s.handler = security.HeadersMiddleware(
@@ -116,6 +132,7 @@ func (s *Server) buildPageVM(ctx context.Context) (ui.PageVM, error) {
 
 	vm := ui.PageVM{
 		DatagruntVersion: health.DatagruntVersion,
+		WorkspaceMode:    "tabular",
 		Datasets:         datasets,
 		Workbench: ui.WorkbenchVM{
 			ActiveTab: "sql",

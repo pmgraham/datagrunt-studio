@@ -104,6 +104,117 @@ func (f *fakeWorker) ResetSession(_ context.Context) ([]worker.Dataset, error) {
 	return f.datasets, nil
 }
 
+func (f *fakeWorker) ListPDFs(_ context.Context) (worker.PDFListResponse, error) {
+	return worker.PDFListResponse{
+		Documents: []worker.PDFDocumentListItem{{
+			DocID:         "11111111111111111111111111111111",
+			Filename:      "invoice.pdf",
+			PageCount:     1,
+			ElementCount:  4,
+			TableCount:    1,
+			ElementsTable: "documents.invoice",
+		}},
+		Providers: map[string]bool{"gemini": true, "anthropic": false, "openai": false, "ollama": true},
+	}, nil
+}
+
+func (f *fakeWorker) GetPDF(_ context.Context, docID string) (worker.PDFDetailResponse, error) {
+	return worker.PDFDetailResponse{
+		Document: worker.PDFDocumentDetail{
+			DocID:         docID,
+			Filename:      "invoice.pdf",
+			OCR:           "auto",
+			DPI:           200,
+			PageCount:     1,
+			ElementCount:  4,
+			TableCount:    1,
+			ElementsTable: "documents.invoice",
+			Pages:         []worker.PDFPageSummary{{PageNumber: 1, WidthPt: 612, HeightPt: 792, Status: "ok", Route: "digital", ElementCount: 4, HasPreview: true}},
+			Markdown:      "# Invoice INV-100",
+		},
+		Documents: []worker.PDFDocumentListItem{{DocID: docID, Filename: "invoice.pdf", PageCount: 1, ElementCount: 4}},
+		Providers: map[string]bool{"gemini": true, "ollama": true},
+	}, nil
+}
+
+func (f *fakeWorker) ExtractPDF(_ context.Context, file worker.UploadPart, opts worker.PDFExtractOptions) (worker.PDFExtractResponse, error) {
+	_, _ = io.Copy(io.Discard, file.Reader)
+	doc := worker.PDFDocumentDetail{
+		DocID:         "22222222222222222222222222222222",
+		Filename:      file.Filename,
+		OCR:           opts.OCR,
+		DPI:           opts.DPI,
+		PageCount:     1,
+		ElementCount:  3,
+		ElementsTable: "documents.uploaded",
+		Pages:         []worker.PDFPageSummary{{PageNumber: 1, Status: "ok", Route: "digital", HasPreview: true}},
+		Markdown:      "Extracted content",
+	}
+	return worker.PDFExtractResponse{
+		Document:  doc,
+		Documents: []worker.PDFDocumentListItem{{DocID: doc.DocID, Filename: doc.Filename, PageCount: 1}},
+		Datasets:  f.datasets,
+		Providers: map[string]bool{"gemini": true, "ollama": true},
+	}, nil
+}
+
+func (f *fakeWorker) DeletePDF(_ context.Context, _ string) (worker.PDFDeleteResponse, error) {
+	return worker.PDFDeleteResponse{Datasets: f.datasets, Providers: map[string]bool{"gemini": true}}, nil
+}
+
+func (f *fakeWorker) IngestPDFTable(_ context.Context, _ string, _ int) (worker.PDFIngestTableResponse, error) {
+	return worker.PDFIngestTableResponse{
+		Dataset:  worker.Dataset{ID: "tbl1", ShortTable: "documents.invoice_table_1", RowCount: 5},
+		Datasets: f.datasets,
+	}, nil
+}
+
+func (f *fakeWorker) FetchPDFPageImage(_ context.Context, _ string, _ int) (*worker.ExportStream, error) {
+	return &worker.ExportStream{
+		Body:        io.NopCloser(bytes.NewReader([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})),
+		ContentType: "image/png",
+		Filename:    "page_1.png",
+	}, nil
+}
+
+func (f *fakeWorker) FetchPDFFigureImage(_ context.Context, _ string, name string) (*worker.ExportStream, error) {
+	return &worker.ExportStream{
+		Body:        io.NopCloser(bytes.NewReader([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})),
+		ContentType: "image/png",
+		Filename:    name,
+	}, nil
+}
+
+func (f *fakeWorker) ExportPDF(_ context.Context, _ string, format string) (*worker.ExportStream, error) {
+	return &worker.ExportStream{
+		Body:        io.NopCloser(strings.NewReader("# Exported PDF\n")),
+		ContentType: "text/markdown; charset=utf-8",
+		Filename:    "invoice." + format,
+	}, nil
+}
+
+func (f *fakeWorker) RationalizePDF(_ context.Context, _ string, req worker.RationalizeRequest) (worker.RationalizeResponse, error) {
+	ds := &worker.Dataset{ID: "rat1", ShortTable: "rationalized.invoice_rationalized", RowCount: 1}
+	return worker.RationalizeResponse{
+		Result: worker.RationalizeResult{
+			SchemaName:  req.SchemaName,
+			FieldNames:  []string{"invoice_number"},
+			MinFamilies: 1,
+			RecordCount: 1,
+			Items: []worker.RationalizedItem{{
+				Status:          "single_model",
+				Record:          map[string]any{"invoice_number": "INV-100"},
+				GroundingQuotes: []string{"Invoice INV-100"},
+				Sources:         []worker.RationalizedSource{{PageNumber: 1, ElementID: "el-1"}},
+			}},
+			Dataset: ds,
+		},
+		Dataset:   ds,
+		Datasets:  f.datasets,
+		Documents: []worker.PDFDocumentListItem{{DocID: "11111111111111111111111111111111", Filename: "invoice.pdf", HasRationalization: true}},
+	}, nil
+}
+
 func newTestServer() (*web.Server, *http.Cookie) {
 	fw := &fakeWorker{
 		datasets: []worker.Dataset{{
@@ -259,5 +370,89 @@ func TestPagePartialSwapPreservesSearchInputFocus(t *testing.T) {
 	}
 	if !strings.Contains(body, `id="results-pager" hx-swap-oob="outerHTML"`) {
 		t.Fatal("expected OOB update for #results-pager")
+	}
+}
+
+func TestPDFWorkspaceExtractRationalizeAndProxy(t *testing.T) {
+	srv, csrfCookie := newTestServer()
+
+	// Switch to PDF Studio workspace
+	wsReq := httptest.NewRequest(http.MethodGet, "/workspace/pdf", nil)
+	wsRec := httptest.NewRecorder()
+	srv.ServeHTTP(wsRec, wsReq)
+	if wsRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /workspace/pdf, got %d", wsRec.Code)
+	}
+	if !strings.Contains(wsRec.Body.String(), "invoice.pdf") {
+		t.Fatal("expected active PDF filename in PDF workspace HTML")
+	}
+
+	// Upload rejects non-PDF magic bytes
+	uploadPDF := func(name string, payload []byte) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("ocr", "never")
+		_ = mw.WriteField("dpi", "150")
+		fw, _ := mw.CreateFormFile("file", name)
+		_, _ = fw.Write(payload)
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/pdf/extract", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	bad := uploadPDF("spoofed.pdf", []byte("not a real pdf"))
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-PDF header, got %d", bad.Code)
+	}
+
+	ok := uploadPDF("report.pdf", []byte("%PDF-1.4\n%%EOF\n"))
+	if ok.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid PDF upload, got %d: %s", ok.Code, ok.Body.String())
+	}
+	if !strings.Contains(ok.Body.String(), "report.pdf") {
+		t.Fatal("expected extracted PDF filename in response")
+	}
+
+	// Page image proxy returns PNG with nosniff
+	imgReq := httptest.NewRequest(http.MethodGet, "/pdf/11111111111111111111111111111111/page/1", nil)
+	imgRec := httptest.NewRecorder()
+	srv.ServeHTTP(imgRec, imgReq)
+	if imgRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for page image, got %d", imgRec.Code)
+	}
+	if imgRec.Header().Get("Content-Type") != "image/png" || imgRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected image headers: ct=%q nosniff=%q", imgRec.Header().Get("Content-Type"), imgRec.Header().Get("X-Content-Type-Options"))
+	}
+
+	// Rationalize POST returns grounded records + DuckDB SQL button
+	form := url.Values{
+		"schema_name":       {"InvoiceSummary"},
+		"prompt":            {"Extract invoice numbers"},
+		"provider":          {"gemini"},
+		"field_name":        {"invoice_number"},
+		"field_type":        {"str"},
+		"field_required":    {"true"},
+		"field_is_key":      {"true"},
+		"field_description": {"Invoice ID"},
+		"multimodal":        {"true"},
+	}
+	ratReq := httptest.NewRequest(http.MethodPost, "/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(form.Encode()))
+	ratReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ratReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	ratReq.AddCookie(csrfCookie)
+	ratRec := httptest.NewRecorder()
+	srv.ServeHTTP(ratRec, ratReq)
+	if ratRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /pdf/{id}/rationalize, got %d: %s", ratRec.Code, ratRec.Body.String())
+	}
+	ratBody := ratRec.Body.String()
+	if !strings.Contains(ratBody, "INV-100") || !strings.Contains(ratBody, "rationalized.invoice_rationalized") {
+		t.Fatalf("expected rationalized record and DuckDB table button in HTML: %s", ratBody)
 	}
 }

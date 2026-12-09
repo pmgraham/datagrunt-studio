@@ -10,7 +10,7 @@ license = "MIT"
 authors = [{ name = "Martin Graham" }]
 requires-python = ">=3.11"
 dependencies = [
-    "datagrunt>=5.7.0",
+    "datagrunt[pdf,rationalize]>=5.7.0",
     "duckdb>=1.0",
     "fastapi>=0.115",
     "uvicorn>=0.30",

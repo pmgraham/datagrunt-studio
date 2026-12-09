@@ -11,14 +11,16 @@ from typing import Any, Literal
 
 import datagrunt
 import duckdb
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from studio_worker import datagrunt_service as svc
+from studio_worker import pdf_service as pdf_svc
 from studio_worker.config import Settings
 from studio_worker.error_reporting import http_error
+from studio_worker.pdf_registry import PDFRecord
 from studio_worker.query_engine import ExportWriteError
 from studio_worker.session import StudioSession
 from studio_worker.session_registry import Dataset
@@ -112,6 +114,32 @@ class ExportRequest(BaseModel):
     dataset_id: str | None = None
     format: Literal["csv", "parquet", "json"] = "csv"
     filename: str = "export"
+
+
+class SchemaFieldDTO(BaseModel):
+    name: str
+    field_type: pdf_svc.FieldTypeName = "str"
+    required: bool = True
+    is_key: bool = False
+    description: str = ""
+
+
+class RationalizeRequest(BaseModel):
+    schema_name: str = "ExtractedRecord"
+    fields: list[SchemaFieldDTO]
+    prompt: str
+    provider: pdf_svc.ProviderName = "gemini"
+    model: str = ""
+    api_key: str | None = None
+    base_url: str | None = None
+    secondary_provider: pdf_svc.ProviderName | None = None
+    secondary_model: str = ""
+    secondary_api_key: str | None = None
+    secondary_base_url: str | None = None
+    multimodal: bool = True
+    include_disputed: bool = False
+    table_name: str = ""
+    timeout_s: float = Field(default=90.0, ge=10.0, le=300.0)
 
 
 def _to_dto(ds: Dataset) -> DatasetDTO:
@@ -491,6 +519,292 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def reset_session() -> dict[str, Any]:
         session.seed()
         return {"datasets": _all_dtos()}
+
+    # ------------------------------------------------------------------
+    # PDF extraction & AI schema rationalization routes
+    # ------------------------------------------------------------------
+
+    @app.get("/pdf")
+    def list_pdfs() -> dict[str, Any]:
+        return {"documents": session.pdfs.list(), "providers": pdf_svc.provider_status()}
+
+    @app.get("/pdf/providers")
+    def pdf_providers() -> dict[str, Any]:
+        return {"providers": pdf_svc.provider_status()}
+
+    @app.post("/pdf/extract")
+    async def extract_pdf_upload(
+        file: UploadFile = File(...),
+        ocr: pdf_svc.OCRMode = Form(default="auto"),
+        dpi: int = Form(default=200, ge=72, le=300),
+        password: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        safe_name = _safe_basename(file.filename or "document.pdf")
+        if Path(safe_name).suffix.lower() not in pdf_svc.ALLOWED_PDF_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .pdf files are supported for PDF extraction.")
+
+        doc_id = session.pdfs.new_doc_id()
+        uploads_dir = session.pdf_dir / "uploads"
+        assets_dir = session.pdf_dir / "assets" / doc_id
+        uploads_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dest = uploads_dir / f"{doc_id}.pdf"
+
+        written = 0
+        max_bytes = session.settings.max_upload_bytes
+        head = b""
+        try:
+            with dest.open("wb") as fh:
+                while True:
+                    chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if not head:
+                        head = chunk[:8]
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise HTTPException(status_code=413, detail="Uploaded PDF exceeds size limit.")
+                    fh.write(chunk)
+            if written == 0 or not head.startswith(pdf_svc.PDF_MAGIC):
+                raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF document.")
+            dest.chmod(0o600)
+
+            extracted = pdf_svc.extract_pdf(
+                dest,
+                assets_dir,
+                session.parquet_dir,
+                original_filename=safe_name,
+                ocr=ocr,
+                dpi=dpi,
+                password=password,
+            )
+            ds = session.registry.add_from_parquet(
+                safe_name,
+                "pdf",
+                extracted.elements_parquet,
+                schema_name="documents",
+                force_text=False,
+            )
+            parts = ds.table.split(".")
+            short_table = ".".join(parts[1:]) if len(parts) == 3 else ds.table
+            rec = PDFRecord(
+                doc_id=doc_id,
+                filename=safe_name,
+                pdf_path=dest,
+                asset_dir=assets_dir,
+                doc=extracted.doc,
+                summary=extracted.summary,
+                page_files=extracted.page_files,
+                figure_files=extracted.figure_files,
+                elements_dataset_id=ds.id,
+                elements_table=short_table,
+            )
+            session.pdfs.add(rec)
+        except HTTPException:
+            dest.unlink(missing_ok=True)
+            pdf_svc.cleanup_artifact_paths([assets_dir])
+            raise
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            pdf_svc.cleanup_artifact_paths([assets_dir])
+            raise http_error(400, f"Could not extract {safe_name}", exc) from exc
+
+        return {
+            "document": rec.to_detail_dto(),
+            "documents": session.pdfs.list(),
+            "datasets": _all_dtos(),
+            "providers": pdf_svc.provider_status(),
+        }
+
+    @app.get("/pdf/{doc_id}")
+    def get_pdf_detail(doc_id: str) -> dict[str, Any]:
+        if not _STAGED_ID_RE.match(doc_id):
+            raise HTTPException(status_code=400, detail="Invalid PDF document id.")
+        rec = session.pdfs.get(doc_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="PDF document not found.")
+        return {
+            "document": rec.to_detail_dto(),
+            "documents": session.pdfs.list(),
+            "providers": pdf_svc.provider_status(),
+        }
+
+    @app.delete("/pdf/{doc_id}")
+    def delete_pdf(doc_id: str) -> dict[str, Any]:
+        if not _STAGED_ID_RE.match(doc_id):
+            raise HTTPException(status_code=400, detail="Invalid PDF document id.")
+        rec = session.pdfs.remove(doc_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="PDF document not found.")
+        if rec.elements_dataset_id:
+            session.registry.remove(rec.elements_dataset_id)
+        return {
+            "documents": session.pdfs.list(),
+            "datasets": _all_dtos(),
+            "providers": pdf_svc.provider_status(),
+        }
+
+    @app.get("/pdf/{doc_id}/page/{page_num}")
+    def get_pdf_page_image(doc_id: str, page_num: int) -> FileResponse:
+        if not _STAGED_ID_RE.match(doc_id):
+            raise HTTPException(status_code=400, detail="Invalid PDF document id.")
+        rec = session.pdfs.get(doc_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="PDF document not found.")
+        img_path = rec.page_files.get(page_num)
+        if img_path is None or not img_path.exists():
+            raise HTTPException(status_code=404, detail="Rendered page preview not available.")
+        return FileResponse(path=str(img_path), media_type="image/png")
+
+    @app.get("/pdf/{doc_id}/figure/{filename}")
+    def get_pdf_figure_image(doc_id: str, filename: str) -> FileResponse:
+        if not _STAGED_ID_RE.match(doc_id):
+            raise HTTPException(status_code=400, detail="Invalid PDF document id.")
+        rec = session.pdfs.get(doc_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="PDF document not found.")
+        img_path = rec.figure_files.get(filename)
+        if img_path is None or not img_path.exists():
+            raise HTTPException(status_code=404, detail="Extracted figure image not found.")
+        return FileResponse(path=str(img_path), media_type="image/png")
+
+    @app.post("/pdf/{doc_id}/tables/{table_idx}/ingest")
+    def ingest_pdf_table(doc_id: str, table_idx: int) -> dict[str, Any]:
+        if not _STAGED_ID_RE.match(doc_id):
+            raise HTTPException(status_code=400, detail="Invalid PDF document id.")
+        rec = session.pdfs.get(doc_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="PDF document not found.")
+        tables = rec.doc.tables
+        if table_idx < 0 or table_idx >= len(tables):
+            raise HTTPException(status_code=404, detail="Table index out of range.")
+        try:
+            pq_path = pdf_svc.table_to_parquet(tables[table_idx], session.parquet_dir)
+            stem = Path(rec.filename).stem
+            ds = session.registry.add_from_parquet(
+                f"{stem}_table_{table_idx + 1}.pdf",
+                "pdf",
+                pq_path,
+                schema_name="documents",
+                force_text=True,
+            )
+        except Exception as exc:
+            raise http_error(400, "Could not load extracted table into DuckDB", exc) from exc
+        return {"dataset": _to_dto(ds).model_dump(), "datasets": _all_dtos()}
+
+    @app.get("/pdf/{doc_id}/export")
+    def export_pdf(
+        doc_id: str,
+        fmt: pdf_svc.PDFExportFormat = Query(default="markdown", alias="format"),
+    ) -> FileResponse:
+        if not _STAGED_ID_RE.match(doc_id):
+            raise HTTPException(status_code=400, detail="Invalid PDF document id.")
+        rec = session.pdfs.get(doc_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="PDF document not found.")
+        stem = _SAFE_FILENAME_RE.sub("_", Path(rec.filename).stem).strip("._") or "document"
+        try:
+            out_path, media_type, download_name, cleanup = pdf_svc.export_pdf_artifact(
+                rec.doc,
+                fmt,
+                session.export_dir,
+                stem,
+                pdf_path=rec.pdf_path,
+                ocr=rec.summary.get("ocr", "auto"),
+                dpi=int(rec.summary.get("dpi", 200)),
+                page_files=rec.page_files,
+                figure_files=rec.figure_files,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise http_error(500, "Could not export PDF artifact", exc) from exc
+        return FileResponse(
+            path=str(out_path),
+            media_type=media_type,
+            filename=download_name,
+            background=BackgroundTask(pdf_svc.cleanup_artifact_paths, cleanup),
+        )
+
+    @app.post("/pdf/{doc_id}/rationalize")
+    def rationalize_pdf(doc_id: str, req: RationalizeRequest) -> dict[str, Any]:
+        if not _STAGED_ID_RE.match(doc_id):
+            raise HTTPException(status_code=400, detail="Invalid PDF document id.")
+        rec = session.pdfs.get(doc_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="PDF document not found.")
+
+        fields = [
+            pdf_svc.SchemaFieldSpec(
+                name=f.name,
+                field_type=f.field_type,
+                required=f.required,
+                is_key=f.is_key,
+                description=f.description,
+            )
+            for f in req.fields
+        ]
+        try:
+            providers = [
+                pdf_svc.build_provider(
+                    pdf_svc.ProviderSpec(
+                        provider=req.provider,
+                        model=req.model,
+                        api_key=req.api_key,
+                        base_url=req.base_url,
+                    )
+                )
+            ]
+            if req.secondary_provider:
+                providers.append(
+                    pdf_svc.build_provider(
+                        pdf_svc.ProviderSpec(
+                            provider=req.secondary_provider,
+                            model=req.secondary_model,
+                            api_key=req.secondary_api_key,
+                            base_url=req.secondary_base_url,
+                        )
+                    )
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            payload, out_parquet = pdf_svc.run_rationalization(
+                rec.doc,
+                session.parquet_dir,
+                schema_name=req.schema_name,
+                fields=fields,
+                prompt=req.prompt,
+                providers=providers,
+                multimodal=req.multimodal,
+                include_disputed=req.include_disputed,
+                timeout_s=req.timeout_s,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise http_error(400, "Rationalization failed", exc) from exc
+
+        dataset_dto: dict[str, Any] | None = None
+        if out_parquet is not None:
+            target_stem = (req.table_name or "").strip() or f"{Path(rec.filename).stem}_rationalized"
+            ds = session.registry.add_from_parquet(
+                target_stem,
+                "rationalized",
+                out_parquet,
+                schema_name="rationalized",
+                force_text=False,
+            )
+            dataset_dto = _to_dto(ds).model_dump()
+            payload["dataset"] = dataset_dto
+
+        rec.last_rationalization = payload
+        return {
+            "result": payload,
+            "dataset": dataset_dto,
+            "datasets": _all_dtos(),
+            "documents": session.pdfs.list(),
+        }
 
     return app
 
