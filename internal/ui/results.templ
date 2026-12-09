@@ -28,81 +28,122 @@ templ ResultsPanel(vm ResultsVM) {
 			</div>
 		} else {
 			@resultsToolbar(vm)
-			@resultsTable(vm)
+			<div id="results-table-container" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+				@ResultsTableArea(vm)
+			</div>
 		}
+	</div>
+}
+
+templ ResultsMeta(vm ResultsVM, oob bool) {
+	<div
+		id="results-meta"
+		if oob {
+			hx-swap-oob="outerHTML"
+		}
+		class="flex items-center gap-2 text-xs"
+	>
+		<span class="font-mono-code text-ink font-medium">
+			if vm.Total == 0 {
+				0 rows
+			} else {
+				{ fmt.Sprintf("%d–%d of %s rows", vm.Offset+1, min(vm.Offset+len(vm.Rows), vm.Total), FormatCount(vm.Total)) }
+			}
+		</span>
+		<span class="px-1.5 py-0.5 rounded bg-elevated border border-subtle text-[11px] font-mono-code text-ink-secondary">
+			{ fmt.Sprintf("%.1f ms", vm.DurationMS) }
+		</span>
+		if vm.StatusMessage != "" {
+			<span class="text-accent text-[11px] font-medium">{ vm.StatusMessage }</span>
+		}
+	</div>
+}
+
+templ ResultsSortFields(vm ResultsVM, oob bool) {
+	<div
+		id="results-sort-fields"
+		if oob {
+			hx-swap-oob="outerHTML"
+		}
+		class="hidden"
+	>
+		<input type="hidden" name="sort_column" value={ vm.SortColumn }/>
+		<input type="hidden" name="sort_direction" value={ vm.SortDirection }/>
+	</div>
+}
+
+templ ResultsPager(vm ResultsVM, oob bool) {
+	<div
+		id="results-pager"
+		if oob {
+			hx-swap-oob="outerHTML"
+		}
+		class="inline-flex items-center rounded-md border border-subtle overflow-hidden"
+	>
+		<button
+			type="button"
+			disabled?={ vm.Offset <= 0 }
+			hx-post="/query/page"
+			hx-vals={ pageVals(vm.SQL, max(0, vm.Offset-vm.Limit), vm.Limit, vm.Search, vm.SortColumn, vm.SortDirection) }
+			hx-target="#results-table-container"
+			hx-swap="innerHTML"
+			hx-sync="#results-search-form:replace"
+			class="px-2 py-1 text-xs text-ink-secondary bg-elevated hover:bg-surface-hover disabled:opacity-40 cursor-pointer disabled:cursor-default"
+			aria-label="Previous page"
+		>
+			←
+		</button>
+		<button
+			type="button"
+			disabled?={ vm.Offset+vm.Limit >= vm.Total }
+			hx-post="/query/page"
+			hx-vals={ pageVals(vm.SQL, vm.Offset+vm.Limit, vm.Limit, vm.Search, vm.SortColumn, vm.SortDirection) }
+			hx-target="#results-table-container"
+			hx-swap="innerHTML"
+			hx-sync="#results-search-form:replace"
+			class="px-2 py-1 text-xs text-ink-secondary bg-elevated hover:bg-surface-hover border-l border-subtle disabled:opacity-40 cursor-pointer disabled:cursor-default"
+			aria-label="Next page"
+		>
+			→
+		</button>
 	</div>
 }
 
 templ resultsToolbar(vm ResultsVM) {
 	<div class="px-3.5 py-2 border-b border-subtle bg-elevated/40 flex flex-wrap items-center justify-between gap-2">
-		<div class="flex items-center gap-2 text-xs">
-			<span class="font-mono-code text-ink font-medium">
-				if vm.Total == 0 {
-					0 rows
-				} else {
-					{ fmt.Sprintf("%d–%d of %s rows", vm.Offset+1, min(vm.Offset+len(vm.Rows), vm.Total), FormatCount(vm.Total)) }
-				}
-			</span>
-			<span class="px-1.5 py-0.5 rounded bg-elevated border border-subtle text-[11px] font-mono-code text-ink-secondary">
-				{ fmt.Sprintf("%.1f ms", vm.DurationMS) }
-			</span>
-			if vm.StatusMessage != "" {
-				<span class="text-accent text-[11px] font-medium">{ vm.StatusMessage }</span>
-			}
-		</div>
+		@ResultsMeta(vm, false)
 
 		<div class="flex items-center gap-2">
 			<form
+				id="results-search-form"
 				hx-post="/query/page"
-				hx-target="#results-pane"
+				hx-target="#results-table-container"
 				hx-swap="innerHTML"
+				hx-sync="this:replace"
 				class="flex items-center gap-1.5"
 			>
 				<input type="hidden" name="sql" value={ vm.SQL }/>
 				<input type="hidden" name="limit" value={ fmt.Sprintf("%d", vm.Limit) }/>
-				<input type="hidden" name="sort_column" value={ vm.SortColumn }/>
-				<input type="hidden" name="sort_direction" value={ vm.SortDirection }/>
+				@ResultsSortFields(vm, false)
 				<input
+					id="results-search"
 					type="search"
 					name="search"
 					value={ vm.Search }
 					placeholder="Filter rows…"
 					aria-label="Filter result rows"
+					autocomplete="off"
 					hx-post="/query/page"
-					hx-trigger="input changed delay:250ms, search"
+					hx-trigger="input changed delay:200ms, search"
 					hx-include="closest form"
-					hx-target="#results-pane"
+					hx-target="#results-table-container"
 					hx-swap="innerHTML"
+					hx-sync="closest form:replace"
 					class="w-44 rounded-md border border-subtle bg-canvas px-2.5 py-1 text-xs text-ink focus:outline-none focus:border-emerald-500 select-text"
 				/>
 			</form>
 
-			<div class="inline-flex items-center rounded-md border border-subtle overflow-hidden">
-				<button
-					type="button"
-					disabled?={ vm.Offset <= 0 }
-					hx-post="/query/page"
-					hx-vals={ pageVals(vm.SQL, max(0, vm.Offset-vm.Limit), vm.Limit, vm.Search, vm.SortColumn, vm.SortDirection) }
-					hx-target="#results-pane"
-					hx-swap="innerHTML"
-					class="px-2 py-1 text-xs text-ink-secondary bg-elevated hover:bg-surface-hover disabled:opacity-40 cursor-pointer disabled:cursor-default"
-					aria-label="Previous page"
-				>
-					←
-				</button>
-				<button
-					type="button"
-					disabled?={ vm.Offset+vm.Limit >= vm.Total }
-					hx-post="/query/page"
-					hx-vals={ pageVals(vm.SQL, vm.Offset+vm.Limit, vm.Limit, vm.Search, vm.SortColumn, vm.SortDirection) }
-					hx-target="#results-pane"
-					hx-swap="innerHTML"
-					class="px-2 py-1 text-xs text-ink-secondary bg-elevated hover:bg-surface-hover border-l border-subtle disabled:opacity-40 cursor-pointer disabled:cursor-default"
-					aria-label="Next page"
-				>
-					→
-				</button>
-			</div>
+			@ResultsPager(vm, false)
 
 			<details class="relative">
 				<summary class="list-none inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-ink bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer">
@@ -128,6 +169,26 @@ templ exportOption(sql, filename, format, label, csrfToken string) {
 			{ label }
 		</button>
 	</form>
+}
+
+templ ResultsTableArea(vm ResultsVM) {
+	if vm.ErrorMessage != "" {
+		<div class="p-4">
+			<div role="alert" class="rounded-lg border border-red-500/40 bg-red-500/10 p-3.5 text-xs">
+				<p class="font-semibold text-danger">Filter Error</p>
+				<p class="mt-1 font-mono-code text-ink whitespace-pre-wrap select-text">{ vm.ErrorMessage }</p>
+			</div>
+		</div>
+	} else if len(vm.Rows) == 0 && vm.Search != "" {
+		<div class="flex-1 flex items-center justify-center p-6 text-center">
+			<div>
+				<p class="text-xs font-medium text-ink">No rows match "{ vm.Search }"</p>
+				<p class="text-[11px] text-ink-secondary mt-1">Edit or clear the filter box to restore all rows.</p>
+			</div>
+		</div>
+	} else {
+		@resultsTable(vm)
+	}
 }
 
 templ resultsTable(vm ResultsVM) {
@@ -172,8 +233,9 @@ templ sortableHeader(vm ResultsVM, col, colType string) {
 			aria-description="Sortable"
 			hx-post="/query/page"
 			hx-vals={ pageVals(vm.SQL, 0, vm.Limit, vm.Search, col, nextSortDir(vm.SortColumn, col, vm.SortDirection)) }
-			hx-target="#results-pane"
+			hx-target="#results-table-container"
 			hx-swap="innerHTML"
+			hx-sync="#results-search-form:replace"
 		>
 			<span class="flex items-center gap-1.5 min-w-0">
 				<span class="font-mono-code text-xs text-ink">{ col }</span>

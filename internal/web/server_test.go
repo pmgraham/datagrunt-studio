@@ -230,3 +230,34 @@ func TestStageUploadRejectsFakeParquetAndAcceptsCSV(t *testing.T) {
 		t.Fatalf("expected 200 for valid csv, got %d: %s", ok.Code, ok.Body.String())
 	}
 }
+
+func TestPagePartialSwapPreservesSearchInputFocus(t *testing.T) {
+	srv, csrfCookie := newTestServer()
+
+	form := url.Values{
+		"sql":    {"SELECT * FROM imported.raw_sales_data"},
+		"search": {"East"},
+		"limit":  {"50"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/query/page", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	req.Header.Set("HX-Target", "results-table-container")
+	req.AddCookie(csrfCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from partial /query/page, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, `id="results-search"`) {
+		t.Fatal("partial filter swap must not replace #results-search input (causes focus loss)")
+	}
+	if !strings.Contains(body, `id="results-meta" hx-swap-oob="outerHTML"`) {
+		t.Fatal("expected OOB update for #results-meta")
+	}
+	if !strings.Contains(body, `id="results-pager" hx-swap-oob="outerHTML"`) {
+		t.Fatal("expected OOB update for #results-pager")
+	}
+}

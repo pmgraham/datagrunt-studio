@@ -252,15 +252,21 @@ func (s *Server) handlePageQuery(w http.ResponseWriter, r *http.Request) {
 		SortColumn:    sortPtr,
 		SortDirection: sortDir,
 	})
+	partialTarget := r.Header.Get("HX-Target") == "results-table-container"
 	if err != nil {
-		s.render(w, r, http.StatusOK, ui.ResultsPanel(ui.ResultsVM{
+		errVM := ui.ResultsVM{
 			SQL:          sqlText,
 			ErrorMessage: safeErrorMessage(err, "Could not page query results"),
-		}))
+		}
+		if partialTarget {
+			s.render(w, r, http.StatusOK, ui.ResultsTableArea(errVM))
+		} else {
+			s.render(w, r, http.StatusOK, ui.ResultsPanel(errVM))
+		}
 		return
 	}
 
-	s.render(w, r, http.StatusOK, ui.ResultsPanel(ui.ResultsVM{
+	vm := ui.ResultsVM{
 		SQL:           sqlText,
 		Columns:       page.Columns,
 		ColumnTypes:   page.ColumnTypes,
@@ -274,7 +280,19 @@ func (s *Server) handlePageQuery(w http.ResponseWriter, r *http.Request) {
 		DurationMS:    page.DurationMS,
 		HasResultSet:  true,
 		ExportName:    "query_export",
-	}))
+	}
+	if partialTarget {
+		// Swap only the table body + OOB meta/pager/sort inputs so the live
+		// search input never loses focus or drops keystrokes while typing.
+		s.render(w, r, http.StatusOK,
+			ui.ResultsTableArea(vm),
+			ui.ResultsMeta(vm, true),
+			ui.ResultsPager(vm, true),
+			ui.ResultsSortFields(vm, true),
+		)
+		return
+	}
+	s.render(w, r, http.StatusOK, ui.ResultsPanel(vm))
 }
 
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
