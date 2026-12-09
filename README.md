@@ -24,6 +24,7 @@ Switch to **PDF Studio** in the top bar to:
 
 ```bash
 make worker-sync
+make setup    # optional: configure AI provider API keys in private 0600 providers.env
 make dev
 ```
 

@@ -10,7 +10,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/pmgraham/datagrunt-studio/internal/secrets"
 	"github.com/pmgraham/datagrunt-studio/internal/security"
 	"github.com/pmgraham/datagrunt-studio/internal/sqlgen"
 	"github.com/pmgraham/datagrunt-studio/internal/ui"
@@ -52,16 +54,34 @@ func (s *Server) defaultPDFVM(docs []worker.PDFDocumentListItem, active *worker.
 		stem := strings.TrimSuffix(active.Filename, filepath.Ext(active.Filename))
 		tableName = stem + "_rationalized"
 	}
+	mergedProviders := make(map[string]bool, len(providers)+4)
+	for k, v := range providers {
+		mergedProviders[k] = v
+	}
+	for k, v := range s.secrets.ProviderMap() {
+		if v {
+			mergedProviders[k] = true
+		}
+	}
+	var primaryModels []secrets.ModelOption
+	if tab == "rationalize" {
+		mCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		primaryModels = s.secrets.ListModels(mCtx, "gemini")
+		cancel()
+	} else {
+		primaryModels = secrets.FallbackModels("gemini")
+	}
 	return ui.PDFWorkspaceVM{
-		Documents:  docs,
-		Active:     active,
-		ActiveTab:  tab,
-		Providers:  providers,
-		SchemaName: defaultPreset.SchemaName,
-		Prompt:     defaultPreset.Prompt,
-		TableName:  tableName,
-		Provider:   "gemini",
-		Fields:     defaultPreset.Fields,
+		Documents:     docs,
+		Active:        active,
+		ActiveTab:     tab,
+		Providers:     mergedProviders,
+		SchemaName:    defaultPreset.SchemaName,
+		Prompt:        defaultPreset.Prompt,
+		TableName:     tableName,
+		Provider:      "gemini",
+		PrimaryModels: primaryModels,
+		Fields:        defaultPreset.Fields,
 	}
 }
 
@@ -430,13 +450,42 @@ func (s *Server) handleRationalizePDF(w http.ResponseWriter, r *http.Request) {
 		SecondaryBaseURL:  strings.TrimSpace(r.FormValue("secondary_base_url")),
 		Multimodal:        r.FormValue("multimodal") == "true",
 		IncludeDisputed:   r.FormValue("include_disputed") == "true",
+		ThinkingLevel:     strings.TrimSpace(r.FormValue("thinking_level")),
 		TableName:         strings.TrimSpace(r.FormValue("table_name")),
+	}
+	if req.ThinkingLevel == "" {
+		req.ThinkingLevel = "LOW"
 	}
 	if req.SchemaName == "" {
 		req.SchemaName = "ExtractedRecord"
 	}
 	if req.Provider == "" {
 		req.Provider = "gemini"
+	}
+	// Resolve saved credentials from private 0600 providers.env when not overridden inline.
+	if req.Provider == "ollama" {
+		if req.BaseURL == "" {
+			if urlVal, _ := s.secrets.Resolve("ollama"); urlVal != "" {
+				req.BaseURL = urlVal
+			}
+		}
+	} else if req.APIKey == "" {
+		if keyVal, _ := s.secrets.Resolve(req.Provider); keyVal != "" {
+			req.APIKey = keyVal
+		}
+	}
+	if req.SecondaryProvider != "" {
+		if req.SecondaryProvider == "ollama" {
+			if req.SecondaryBaseURL == "" {
+				if urlVal, _ := s.secrets.Resolve("ollama"); urlVal != "" {
+					req.SecondaryBaseURL = urlVal
+				}
+			}
+		} else if req.SecondaryAPIKey == "" {
+			if keyVal, _ := s.secrets.Resolve(req.SecondaryProvider); keyVal != "" {
+				req.SecondaryAPIKey = keyVal
+			}
+		}
 	}
 
 	timeout := s.cfg.PDFTimeout

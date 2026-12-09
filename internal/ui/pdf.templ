@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/pmgraham/datagrunt-studio/internal/secrets"
 	"github.com/pmgraham/datagrunt-studio/internal/worker"
 )
 
@@ -961,12 +962,20 @@ templ pdfExtractedReferencePane(doc worker.PDFDocumentDetail) {
 templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 	<div class="space-y-4">
 		@templ.JSONScript("pdf-presets-data", PDFPresets())
+		<div id="pdf-rationalize-results">
+			if vm.RationalizeError != "" {
+				@PDFRationalizeError(vm.RationalizeError)
+			} else if vm.Active.LastRationalize != nil {
+				@PDFRationalizeResults(vm.Active.DocID, *vm.Active.LastRationalize)
+			}
+		</div>
 		<form
 			id="pdf-rationalize-form"
 			hx-post={ "/pdf/" + vm.Active.DocID + "/rationalize" }
 			hx-target="#pdf-rationalize-results"
 			hx-swap="innerHTML"
 			hx-indicator="#rat-spinner"
+			hx-disabled-elt="find button[type=submit]"
 			class="rounded-lg border border-subtle bg-panel p-4 space-y-4"
 		>
 			<div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-subtle">
@@ -1074,12 +1083,28 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 
 			<div class="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-subtle">
 				<div>
-					<label for="rat-provider" class="block text-[11px] font-medium text-ink-secondary mb-1">
-						Primary Provider
-					</label>
+					<div class="flex items-center justify-between mb-1">
+						<label for="rat-provider" class="block text-[11px] font-medium text-ink-secondary">
+							Primary Provider
+						</label>
+						<button
+							type="button"
+							data-action="open-keys"
+							hx-get="/settings/keys"
+							hx-target="#keys-dialog-body"
+							hx-swap="innerHTML"
+							class="text-[10px] font-medium text-accent hover:underline cursor-pointer"
+						>
+							Manage keys
+						</button>
+					</div>
 					<select
 						id="rat-provider"
 						name="provider"
+						hx-get="/settings/models?field=model"
+						hx-trigger="change"
+						hx-target="#rat-model-wrap"
+						hx-swap="innerHTML"
 						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink focus:outline-none focus:border-emerald-500"
 					>
 						<option value="gemini" selected?={ vm.Provider == "" || vm.Provider == "gemini" }>
@@ -1098,16 +1123,11 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 				</div>
 				<div>
 					<label for="rat-model" class="block text-[11px] font-medium text-ink-secondary mb-1">
-						Model Name (blank = default)
+						Model
 					</label>
-					<input
-						id="rat-model"
-						name="model"
-						type="text"
-						value={ vm.Model }
-						placeholder="gemini-2.5-flash / llama3.2"
-						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
-					/>
+					<div id="rat-model-wrap">
+						@ModelSelect("rat-model", "model", vm.PrimaryModels, vm.Model, false)
+					</div>
 				</div>
 				<div>
 					<label for="rat-api-key" class="block text-[11px] font-medium text-ink-secondary mb-1">
@@ -1146,6 +1166,10 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 						<select
 							id="rat-provider-2"
 							name="secondary_provider"
+							hx-get="/settings/models?field=secondary_model"
+							hx-trigger="change"
+							hx-target="#rat-model-2-wrap"
+							hx-swap="innerHTML"
 							class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs text-ink"
 						>
 							<option value="">None (Single model)</option>
@@ -1157,13 +1181,9 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 					</div>
 					<div>
 						<label for="rat-model-2" class="block text-[11px] text-ink-secondary mb-1">Secondary Model</label>
-						<input
-							id="rat-model-2"
-							name="secondary_model"
-							type="text"
-							placeholder="claude-sonnet-4-20250514"
-							class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink"
-						/>
+						<div id="rat-model-2-wrap">
+							@ModelSelect("rat-model-2", "secondary_model", nil, "", true)
+						</div>
 					</div>
 					<div>
 						<label for="rat-key-2" class="block text-[11px] text-ink-secondary mb-1">Secondary API Key</label>
@@ -1190,14 +1210,25 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 			</details>
 
 			<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-				<div class="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
+				<div class="flex flex-wrap items-center gap-3 text-xs text-ink-secondary">
 					<label class="inline-flex items-center gap-1.5 cursor-pointer">
 						<input type="checkbox" name="multimodal" value="true" checked class="rounded"/>
-						<span>Multimodal (send page images)</span>
+						<span>Multimodal (page images)</span>
 					</label>
 					<label class="inline-flex items-center gap-1.5 cursor-pointer">
 						<input type="checkbox" name="include_disputed" value="true" class="rounded"/>
-						<span>Include disputed records in DuckDB table</span>
+						<span>Include review rows in DuckDB</span>
+					</label>
+					<label class="inline-flex items-center gap-1.5">
+						<span class="text-[11px] text-ink-muted">Reasoning:</span>
+						<select
+							name="thinking_level"
+							class="rounded border border-subtle bg-canvas px-1.5 py-0.5 text-[11px] text-ink focus:outline-none focus:border-emerald-500"
+						>
+							<option value="LOW" selected>Low (Fast)</option>
+							<option value="MEDIUM">Medium</option>
+							<option value="HIGH">High (Deep)</option>
+						</select>
 					</label>
 				</div>
 				<div class="flex items-center gap-3">
@@ -1206,27 +1237,36 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 					</span>
 					<button
 						type="submit"
-						class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+						class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
 					>
 						Run Rationalization
 					</button>
 				</div>
 			</div>
 		</form>
-
-		<div id="pdf-rationalize-results">
-			if vm.RationalizeError != "" {
-				@PDFRationalizeError(vm.RationalizeError)
-			} else if vm.Active.LastRationalize != nil {
-				@PDFRationalizeResults(vm.Active.DocID, *vm.Active.LastRationalize)
-			}
-		</div>
 	</div>
+}
+
+templ ModelSelect(elemID, name string, models []secrets.ModelOption, selected string, optional bool) {
+	<select
+		id={ elemID }
+		name={ name }
+		class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+	>
+		if optional {
+			<option value="">Select secondary provider first</option>
+		}
+		for i, m := range models {
+			<option value={ m.ID } selected?={ (selected != "" && m.ID == selected) || (selected == "" && !optional && i == 0) }>
+				{ m.Label }
+			</option>
+		}
+	</select>
 }
 
 func envBadgeText(configured bool) string {
 	if configured {
-		return "(env ready)"
+		return "(ready)"
 	}
 	return "(key needed)"
 }

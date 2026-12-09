@@ -40,6 +40,7 @@ templ StudioPage(vm PageVM) {
 						<span class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
 						DuckDB + Datagrunt
 					</span>
+					@APIKeysHeaderButton(vm.ConfiguredKeyCount, false)
 					<button
 						type="button"
 						data-action="open-import"
@@ -106,6 +107,28 @@ templ StudioPage(vm PageVM) {
 				</div>
 				<div id="import-dialog-body" class="p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll">
 					@ImportDropzone("")
+				</div>
+			</dialog>
+
+			<dialog id="keys-dialog" class="studio-dialog max-w-xl w-[min(94vw,38rem)]" closedby="any" aria-labelledby="keys-dialog-title">
+				<div class="flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated">
+					<div>
+						<h2 id="keys-dialog-title" class="text-sm font-semibold text-ink">AI Provider API Keys</h2>
+						<p class="text-[11px] text-ink-secondary">Configure credentials for PDF Schema Rationalization (stored outside Git, mode 0600)</p>
+					</div>
+					<button
+						type="button"
+						data-action="close-keys"
+						class="w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer"
+						aria-label="Close API keys dialog"
+					>
+						<svg viewBox="0 0 16 16" fill="none" class="w-4 h-4" aria-hidden="true">
+							<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path>
+						</svg>
+					</button>
+				</div>
+				<div id="keys-dialog-body" class="p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll">
+					<div class="text-xs text-ink-muted py-4 text-center">Loading provider status...</div>
 				</div>
 			</dialog>
 

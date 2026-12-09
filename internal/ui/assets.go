@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/pmgraham/datagrunt-studio/internal/secrets"
 	"github.com/pmgraham/datagrunt-studio/internal/worker"
 )
 
@@ -233,13 +234,14 @@ type ResultsVM struct {
 
 // PageVM is the top-level view model for the Studio workspace page.
 type PageVM struct {
-	DatagruntVersion string
-	WorkspaceMode    string // "tabular" or "pdf"
-	Datasets         []worker.Dataset
-	ActiveDatasetID  string
-	Workbench        WorkbenchVM
-	Results          ResultsVM
-	PDF              PDFWorkspaceVM
+	DatagruntVersion   string
+	WorkspaceMode      string // "tabular" or "pdf"
+	ConfiguredKeyCount int
+	Datasets           []worker.Dataset
+	ActiveDatasetID    string
+	Workbench          WorkbenchVM
+	Results            ResultsVM
+	PDF                PDFWorkspaceVM
 }
 
 // PDFWorkspaceVM holds state for the PDF Extraction & Rationalization workspace.
@@ -255,6 +257,7 @@ type PDFWorkspaceVM struct {
 	TableName        string
 	Provider         string
 	Model            string
+	PrimaryModels    []secrets.ModelOption
 	Fields           []worker.SchemaField
 }
 
@@ -341,7 +344,8 @@ func ProviderConfigured(providers map[string]bool, name string) bool {
 
 // FormatTokenSummary formats aggregate input/output tokens and latency across models.
 func FormatTokenSummary(t worker.RationalizeTelemetry) string {
-	var inTok, outTok, latMS int
+	var inTok, outTok int
+	var latMS float64
 	for _, u := range t.UsageByModel {
 		inTok += u.InputTokens
 		outTok += u.OutputTokens
@@ -350,7 +354,7 @@ func FormatTokenSummary(t worker.RationalizeTelemetry) string {
 	if inTok == 0 && outTok == 0 && latMS == 0 {
 		return fmt.Sprintf("%d units", t.UnitCount)
 	}
-	return fmt.Sprintf("%s in / %s out tok · %d ms", FormatCount(inTok), FormatCount(outTok), latMS)
+	return fmt.Sprintf("%s in / %s out tok · %.0f ms", FormatCount(inTok), FormatCount(outTok), latMS)
 }
 
 // UniquePages returns sorted unique page numbers cited by a rationalized record.

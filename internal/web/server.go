@@ -11,6 +11,7 @@ import (
 
 	"github.com/a-h/templ"
 	"github.com/pmgraham/datagrunt-studio/internal/config"
+	"github.com/pmgraham/datagrunt-studio/internal/secrets"
 	"github.com/pmgraham/datagrunt-studio/internal/security"
 	"github.com/pmgraham/datagrunt-studio/internal/sqlgen"
 	"github.com/pmgraham/datagrunt-studio/internal/ui"
@@ -26,6 +27,7 @@ const (
 type Server struct {
 	cfg     config.Config
 	worker  worker.Client
+	secrets *secrets.Store
 	logger  *slog.Logger
 	handler http.Handler
 }
@@ -33,9 +35,10 @@ type Server struct {
 // NewServer constructs a fully wired Datagrunt Studio HTTP server.
 func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Server {
 	s := &Server{
-		cfg:    cfg,
-		worker: client,
-		logger: logger,
+		cfg:     cfg,
+		worker:  client,
+		secrets: secrets.NewStore(cfg.DataDir),
+		logger:  logger,
 	}
 
 	mux := http.NewServeMux()
@@ -72,6 +75,12 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Se
 	mux.HandleFunc("GET /pdf/{id}/export", s.handleExportPDF)
 	mux.HandleFunc("POST /pdf/{id}/rationalize", s.handleRationalizePDF)
 	mux.HandleFunc("GET /pdf/{id}/open-sql", s.handleOpenPDFTableInSQL)
+
+	mux.HandleFunc("GET /settings/keys", s.handleGetKeysModal)
+	mux.HandleFunc("GET /settings/models", s.handleListModels)
+	mux.HandleFunc("POST /settings/keys/{provider}", s.handleSaveProviderKey)
+	mux.HandleFunc("DELETE /settings/keys/{provider}", s.handleDeleteProviderKey)
+	mux.HandleFunc("POST /settings/keys/{provider}/test", s.handleTestProviderKey)
 
 	limiter := security.NewRateLimiter(30, 80)
 	s.handler = security.HeadersMiddleware(
@@ -131,9 +140,10 @@ func (s *Server) buildPageVM(ctx context.Context) (ui.PageVM, error) {
 	}
 
 	vm := ui.PageVM{
-		DatagruntVersion: health.DatagruntVersion,
-		WorkspaceMode:    "tabular",
-		Datasets:         datasets,
+		DatagruntVersion:   health.DatagruntVersion,
+		WorkspaceMode:      "tabular",
+		ConfiguredKeyCount: s.secrets.ConfiguredSecretCount(),
+		Datasets:           datasets,
 		Workbench: ui.WorkbenchVM{
 			ActiveTab: "sql",
 			Datasets:  datasets,

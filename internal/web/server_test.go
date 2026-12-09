@@ -19,7 +19,8 @@ import (
 )
 
 type fakeWorker struct {
-	datasets []worker.Dataset
+	datasets        []worker.Dataset
+	lastRationalize worker.RationalizeRequest
 }
 
 func (f *fakeWorker) Health(_ context.Context) (worker.HealthInfo, error) {
@@ -194,6 +195,7 @@ func (f *fakeWorker) ExportPDF(_ context.Context, _ string, format string) (*wor
 }
 
 func (f *fakeWorker) RationalizePDF(_ context.Context, _ string, req worker.RationalizeRequest) (worker.RationalizeResponse, error) {
+	f.lastRationalize = req
 	ds := &worker.Dataset{ID: "rat1", ShortTable: "rationalized.invoice_rationalized", RowCount: 1}
 	return worker.RationalizeResponse{
 		Result: worker.RationalizeResult{
@@ -454,5 +456,85 @@ func TestPDFWorkspaceExtractRationalizeAndProxy(t *testing.T) {
 	ratBody := ratRec.Body.String()
 	if !strings.Contains(ratBody, "INV-100") || !strings.Contains(ratBody, "rationalized.invoice_rationalized") {
 		t.Fatalf("expected rationalized record and DuckDB table button in HTML: %s", ratBody)
+	}
+}
+
+func TestProviderAPIKeyModalNeverEchoesSecretAndInjectsIntoRationalize(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	fw := &fakeWorker{}
+	cfg := config.Config{
+		Host:           "127.0.0.1",
+		Port:           3000,
+		DataDir:        t.TempDir(),
+		MaxUploadBytes: 10 * 1024 * 1024,
+		QueryTimeout:   5 * time.Second,
+		IngestTimeout:  10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	initRec := httptest.NewRecorder()
+	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	csrfCookie := initRec.Result().Cookies()[0]
+
+	// Missing CSRF token fails closed
+	noCSRF := httptest.NewRequest(http.MethodPost, "/settings/keys/gemini", strings.NewReader("value=AIzaSySuperSecret5678"))
+	noCSRF.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	noCSRFRec := httptest.NewRecorder()
+	srv.ServeHTTP(noCSRFRec, noCSRF)
+	if noCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF, got %d", noCSRFRec.Code)
+	}
+
+	// Save key with valid CSRF
+	saveReq := httptest.NewRequest(http.MethodPost, "/settings/keys/gemini", strings.NewReader("value=AIzaSySuperSecret5678"))
+	saveReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	saveReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	saveReq.AddCookie(csrfCookie)
+	saveRec := httptest.NewRecorder()
+	srv.ServeHTTP(saveRec, saveReq)
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving key, got %d: %s", saveRec.Code, saveRec.Body.String())
+	}
+	saveBody := saveRec.Body.String()
+	if strings.Contains(saveBody, "AIzaSySuperSecret") {
+		t.Fatal("full API key was leaked into HTML response!")
+	}
+	if !strings.Contains(saveBody, "••••5678") {
+		t.Fatalf("expected masked last-4 hint in modal response, got: %s", saveBody)
+	}
+
+	// Rationalize without inline api_key automatically injects saved key from providers.env
+	form := url.Values{
+		"schema_name":    {"DocSpec"},
+		"prompt":         {"Extract fields"},
+		"provider":       {"gemini"},
+		"field_name":     {"part_number"},
+		"field_type":     {"str"},
+		"field_required": {"true"},
+		"field_is_key":   {"true"},
+	}
+	ratReq := httptest.NewRequest(http.MethodPost, "/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(form.Encode()))
+	ratReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ratReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	ratReq.AddCookie(csrfCookie)
+	ratRec := httptest.NewRecorder()
+	srv.ServeHTTP(ratRec, ratReq)
+	if ratRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from rationalize, got %d", ratRec.Code)
+	}
+	if fw.lastRationalize.APIKey != "AIzaSySuperSecret5678" {
+		t.Fatalf("expected saved key to be injected into worker request, got %q", fw.lastRationalize.APIKey)
+	}
+
+	// Delete removes saved key
+	delReq := httptest.NewRequest(http.MethodDelete, "/settings/keys/gemini", nil)
+	delReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	delReq.AddCookie(csrfCookie)
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting key, got %d", delRec.Code)
+	}
+	if strings.Contains(delRec.Body.String(), "••••5678") {
+		t.Fatal("deleted key hint still appeared in modal response")
 	}
 }

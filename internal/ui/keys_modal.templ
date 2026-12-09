@@ -1,0 +1,190 @@
+package ui
+
+import (
+	"fmt"
+
+	"github.com/pmgraham/datagrunt-studio/internal/secrets"
+)
+
+// KeysModalVM holds write-only provider status data for the API Keys dialog.
+type KeysModalVM struct {
+	Statuses     []secrets.ProviderStatus
+	FilePath     string
+	ErrorMessage string
+	TestResults  map[string]secrets.TestResult
+}
+
+templ APIKeysHeaderButton(configuredCount int, oob bool) {
+	<button
+		id="api-keys-trigger"
+		if oob {
+			hx-swap-oob="outerHTML"
+		}
+		type="button"
+		data-action="open-keys"
+		hx-get="/settings/keys"
+		hx-target="#keys-dialog-body"
+		hx-swap="innerHTML"
+		class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer"
+		title="Manage AI provider API keys"
+	>
+		<svg viewBox="0 0 16 16" fill="none" class="w-3.5 h-3.5" aria-hidden="true">
+			<circle cx="5.5" cy="8" r="2.75" stroke="currentColor" stroke-width="1.4"></circle>
+			<path d="M8.25 8h6M12 8v2.25M14 8v1.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+		</svg>
+		<span>API Keys</span>
+		if configuredCount > 0 {
+			<span class="px-1.5 py-0.25 rounded-full text-[10px] font-mono-code bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+				{ fmt.Sprintf("%d", configuredCount) }
+			</span>
+		}
+	</button>
+}
+
+templ KeysDialogBody(vm KeysModalVM) {
+	<div class="space-y-3 select-text">
+		if vm.ErrorMessage != "" {
+			<div class="px-3 py-2 rounded-lg border border-red-500/40 bg-red-500/10 text-xs text-danger">
+				{ vm.ErrorMessage }
+			</div>
+		}
+
+		<div class="px-3 py-2 rounded-lg border border-subtle bg-elevated/50 text-[11px] text-ink-secondary space-y-1">
+			<div>
+				Keys are stored outside Git in a private <span class="font-mono-code text-ink">chmod 0600</span> file and never returned to the browser or saved in <span class="font-mono-code">localStorage</span>.
+			</div>
+			<div class="font-mono-code text-[10px] text-ink-muted truncate" title={ vm.FilePath }>
+				File: { vm.FilePath } · CLI alternative: make setup
+			</div>
+		</div>
+
+		<div class="space-y-2.5">
+			for _, st := range vm.Statuses {
+				@providerKeyCard(st, vm.TestResults[st.ID])
+			}
+		</div>
+	</div>
+}
+
+templ providerKeyCard(st secrets.ProviderStatus, testRes secrets.TestResult) {
+	<div class="rounded-lg border border-subtle bg-panel p-3 space-y-2.5">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<div class="flex items-center gap-2 min-w-0">
+				<span class="text-xs font-semibold text-ink">{ st.Label }</span>
+				<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-elevated border border-subtle text-ink-muted">
+					{ st.EnvVar }
+				</span>
+			</div>
+			<div class="flex items-center gap-1.5">
+				@providerSourceBadge(st)
+				if st.Configured {
+					<button
+						type="button"
+						hx-post={ "/settings/keys/" + st.ID + "/test" }
+						hx-target={ "#key-test-" + st.ID }
+						hx-swap="innerHTML"
+						class="px-2 py-0.5 rounded text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+					>
+						Test
+					</button>
+				}
+				if st.HasSaved {
+					<button
+						type="button"
+						hx-delete={ "/settings/keys/" + st.ID }
+						hx-target="#keys-dialog-body"
+						hx-swap="innerHTML"
+						class="px-2 py-0.5 rounded text-[11px] font-medium text-danger bg-elevated hover:bg-red-500/10 border border-subtle cursor-pointer"
+					>
+						Remove
+					</button>
+				}
+			</div>
+		</div>
+
+		<form
+			hx-post={ "/settings/keys/" + st.ID }
+			hx-target="#keys-dialog-body"
+			hx-swap="innerHTML"
+			class="flex items-center gap-2"
+		>
+			if st.IsSecret {
+				<input
+					type="password"
+					name="value"
+					autocomplete="new-password"
+					required
+					placeholder={ keyPlaceholder(st) }
+					class="flex-1 min-w-0 rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+				/>
+			} else {
+				<input
+					type="text"
+					name="value"
+					value={ st.Hint }
+					required
+					placeholder="http://127.0.0.1:11434/v1"
+					class="flex-1 min-w-0 rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
+				/>
+			}
+			<button
+				type="submit"
+				class="px-3 py-1.5 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer shrink-0"
+			>
+				Save
+			</button>
+		</form>
+
+		if st.Source == "env" {
+			<p class="text-[10px] text-ink-muted">
+				Process environment variable is active and takes precedence over saved file values.
+			</p>
+		}
+
+		<div id={ "key-test-" + st.ID }>
+			if testRes.Message != "" {
+				@ProviderTestBadge(testRes)
+			}
+		</div>
+	</div>
+}
+
+templ providerSourceBadge(st secrets.ProviderStatus) {
+	switch st.Source {
+		case "env":
+			<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+				Env ({ st.Hint })
+			</span>
+		case "file":
+			<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+				Saved ({ st.Hint })
+			</span>
+		case "default":
+			<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-sky-500/15 text-sky-500 border border-sky-500/30">
+				Default
+			</span>
+		default:
+			<span class="px-1.5 py-0.5 rounded text-[10px] font-mono-code bg-elevated text-ink-muted border border-subtle">
+				Not set
+			</span>
+	}
+}
+
+templ ProviderTestBadge(res secrets.TestResult) {
+	if res.OK {
+		<div class="px-2.5 py-1.5 rounded text-[11px] bg-emerald-500/10 text-emerald-500 border border-emerald-500/30">
+			{ res.Message }
+		</div>
+	} else {
+		<div class="px-2.5 py-1.5 rounded text-[11px] bg-red-500/10 text-danger border border-red-500/30">
+			{ res.Message }
+		</div>
+	}
+}
+
+func keyPlaceholder(st secrets.ProviderStatus) string {
+	if st.Configured {
+		return "Enter new key to replace saved value..."
+	}
+	return "Paste " + st.EnvVar + "..."
+}

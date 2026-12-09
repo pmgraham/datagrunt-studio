@@ -312,6 +312,7 @@ type RationalizeRequest struct {
 	SecondaryBaseURL  string        `json:"secondary_base_url,omitempty"`
 	Multimodal        bool          `json:"multimodal"`
 	IncludeDisputed   bool          `json:"include_disputed"`
+	ThinkingLevel     string        `json:"thinking_level,omitempty"`
 	TableName         string        `json:"table_name,omitempty"`
 	TimeoutS          float64       `json:"timeout_s,omitempty"`
 }
@@ -359,11 +360,11 @@ type SkippedUnit struct {
 
 // ModelUsageTelemetry summarizes token usage and latency for one provider model.
 type ModelUsageTelemetry struct {
-	Requests     int `json:"requests"`
-	Retries      int `json:"retries"`
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-	LatencyMS    int `json:"latency_ms"`
+	Requests     int     `json:"requests"`
+	Retries      int     `json:"retries"`
+	InputTokens  int     `json:"input_tokens"`
+	OutputTokens int     `json:"output_tokens"`
+	LatencyMS    float64 `json:"latency_ms"`
 }
 
 // RationalizeTelemetry holds run-wide rationalization metrics.
