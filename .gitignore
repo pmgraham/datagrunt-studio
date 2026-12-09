@@ -15,6 +15,9 @@ worker/uv.lock
 
 # Local runtime state & secrets
 .env
+.antigravity_sessions/
+.antigravity_brain/
+.antigravity_latest_session
 .container-data/
 .container-secrets/
 .claude/

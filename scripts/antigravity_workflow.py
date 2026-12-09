@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Antigravity SDK workflow to publish Datagrunt Studio release notes to datagrunt.io on merge to main."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Iterable, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Final
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+_MONTH_NAMES: Final[tuple[str, ...]] = (
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+)
+_REQUIRED_TAGS: Final[frozenset[str]] = frozenset({"datagrunt-studio", "release-notes"})
+_SHORT_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{7,40}$")
+_GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/@~^][A-Za-z0-9._/@~^-]*$")
+_GIT_TIMEOUT_SECONDS: Final[float] = 30.0
+_MAX_DIFF_CHARS: Final[int] = 25_000
+
+_SCHEME_RE: Final[re.Pattern[str]] = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
+_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
+_REF_LINK_RE: Final[re.Pattern[str]] = re.compile(r"^[ ]{0,3}\[(?!\^)([^\]]+)\]:[ \t]*(?:<([^>\n]+)>|(\S+))")
+_AUTOLINK_RE: Final[re.Pattern[str]] = re.compile(r"<([a-zA-Z][a-zA-Z0-9+.-]*:[^<>\s]+)>")
+_HTML_ATTR_RE: Final[re.Pattern[str]] = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+_RAW_FILE_URI_RE: Final[re.Pattern[str]] = re.compile(r"\bfile://[^\s<>)\"'`]*", re.IGNORECASE)
+_RAW_FORBIDDEN_SCHEME_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![a-zA-Z0-9+.-])(?:(?:http|ftp)://[^\s<>)\"'`]*|javascript:[^\s<>)\"'`]*)",
+    re.IGNORECASE,
+)
+
+
+def validate_git_ref(ref: str) -> str:
+    """Validate a git commit/ref argument, rejecting leading dashes, traversal, and whitespace."""
+    if not isinstance(ref, str) or not ref or len(ref) > 256:
+        raise ValueError(f"Invalid git ref: {ref!r}")
+    if ref.startswith("-") or ".." in ref or _GIT_REF_RE.fullmatch(ref) is None:
+        raise ValueError(f"Invalid git ref: {ref!r}")
+    return ref
+
+
+def validate_short_sha(sha: str) -> str:
+    """Validate and normalize a short commit SHA used in release-note filenames."""
+    if not isinstance(sha, str) or not sha.strip():
+        raise ValueError("short_sha must be a non-empty hex string")
+    cleaned = sha.strip().lower()
+    if _SHORT_SHA_RE.fullmatch(cleaned) is None:
+        raise ValueError(f"Invalid commit SHA: {sha!r}")
+    return cleaned[:7]
+
+
+def run_command(cmd: Sequence[str], cwd: Path | str | None = None) -> tuple[int, str, str]:
+    """Run a subprocess argv sequence with shell=False and bounded timeout."""
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
+        raise TypeError("cmd must be a non-empty sequence of string arguments")
+    argv = list(cmd)
+    if any(not isinstance(part, str) or not part for part in argv):
+        raise ValueError("every command argument must be a non-empty string")
+    res = subprocess.run(argv, shell=False, text=True, capture_output=True, cwd=cwd, timeout=_GIT_TIMEOUT_SECONDS)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+
+def expected_blog_dir(site_dir: Path, now: datetime | None = None) -> Path:
+    """Compute the Hugo blog directory for the current (or given) year and month."""
+    current = now if now is not None else datetime.now().astimezone()
+    return site_dir / "content" / "blog" / f"{current.year}" / _MONTH_NAMES[current.month - 1]
+
+
+def post_filename_prefix(short_sha: str) -> str:
+    """Return the required filename prefix `datagrunt-studio-<shortsha>-`."""
+    return f"datagrunt-studio-{validate_short_sha(short_sha)}-"
+
+
+def validate_release_post_filename(post_path: Path, short_sha: str) -> Path:
+    """Enforce `datagrunt-studio-<shortsha>-<slug>.md` naming for Studio release posts."""
+    expected_prefix = post_filename_prefix(short_sha)
+    if post_path.suffix != ".md":
+        raise ValueError(
+            f"Invalid release blog post filename '{post_path.name}': expected '{expected_prefix}<short-description>.md'"
+        )
+    if post_path.name.startswith(expected_prefix) and len(post_path.stem) > len(expected_prefix):
+        return post_path
+    raise ValueError(
+        f"Invalid release blog post filename '{post_path.name}': expected '{expected_prefix}<short-description>.md'"
+    )
+
+
+def parse_frontmatter(content: str) -> tuple[dict[str, object], str]:
+    """Parse minimal YAML frontmatter (scalars and inline/block string lists) cleanly."""
+    lines = content.splitlines()
+    if len(lines) < 3 or lines[0].strip() != "---":
+        raise ValueError("Release blog post is missing YAML frontmatter delimited by '---'")
+
+    end_idx = -1
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx == -1:
+        raise ValueError("Release blog post frontmatter is missing closing '---'")
+
+    meta: dict[str, object] = {}
+    i = 1
+    while i < end_idx:
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if ":" not in raw_line:
+            i += 1
+            continue
+        key, _, rest = raw_line.partition(":")
+        key = key.strip()
+        val = rest.strip()
+        if not val:
+            # Parse YAML block list (- "item")
+            items: list[str] = []
+            j = i + 1
+            while j < end_idx:
+                item_line = lines[j].strip()
+                if item_line.startswith("- "):
+                    items.append(item_line[2:].strip().strip('"').strip("'"))
+                    j += 1
+                elif not item_line:
+                    j += 1
+                else:
+                    break
+            meta[key] = items
+            i = j
+            continue
+        if val.startswith("[") and val.endswith("]"):
+            inner = val[1:-1].strip()
+            items = [part.strip().strip('"').strip("'") for part in inner.split(",") if part.strip()]
+            meta[key] = items
+        elif val.lower() in ("true", "false"):
+            meta[key] = val.lower() == "true"
+        else:
+            meta[key] = val.strip('"').strip("'")
+        i += 1
+
+    body = "\n".join(lines[end_idx + 1 :])
+    return meta, body
+
+
+def validate_frontmatter(content: str) -> list[str]:
+    """Enforce required title, date, draft: false, and mandatory Studio release tags."""
+    errors: list[str] = []
+    try:
+        meta, _ = parse_frontmatter(content)
+    except ValueError as exc:
+        return [str(exc)]
+
+    title = meta.get("title")
+    if not isinstance(title, str) or not title.strip():
+        errors.append("Frontmatter missing non-empty 'title'")
+    if not meta.get("date"):
+        errors.append("Frontmatter missing 'date'")
+    if meta.get("draft") is not False:
+        errors.append("Frontmatter must set 'draft: false' so Hugo publishes the post")
+
+    raw_tags = meta.get("tags")
+    if not isinstance(raw_tags, list):
+        errors.append("Frontmatter 'tags' must be a YAML list")
+    else:
+        tag_set = {str(t).strip().lower() for t in raw_tags if str(t).strip()}
+        missing = sorted(_REQUIRED_TAGS - tag_set)
+        if missing:
+            errors.append(f"Frontmatter 'tags' missing required tag(s): {', '.join(missing)}")
+
+    return errors
+
+
+def _strip_fenced_code_blocks(content: str) -> str:
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in content.splitlines():
+        if not in_fence:
+            match = _FENCE_OPEN_RE.match(line)
+            if match:
+                fence = match.group(2)
+                info = match.group(3)
+                if fence[0] != "`" or "`" not in info:
+                    in_fence = True
+                    fence_char = fence[0]
+                    fence_len = len(fence)
+                    out_lines.append("")
+                    continue
+            out_lines.append(line)
+        else:
+            stripped = line.lstrip(" \t")
+            if stripped.startswith(fence_char * fence_len) and stripped.rstrip(" \t") == fence_char * len(
+                stripped.rstrip(" \t")
+            ):
+                in_fence = False
+            out_lines.append("")
+
+    return "\n".join(out_lines)
+
+
+def _mask_inline_code_spans(text: str) -> str:
+    chars = list(text)
+    n = len(chars)
+    i = 0
+    while i < n:
+        if chars[i] != "`":
+            i += 1
+            continue
+        start = i
+        while i < n and chars[i] == "`":
+            i += 1
+        tick_len = i - start
+        j = i
+        found_end = -1
+        while j < n:
+            if chars[j] == "`":
+                run_start = j
+                while j < n and chars[j] == "`":
+                    j += 1
+                if j - run_start == tick_len:
+                    found_end = j
+                    break
+            else:
+                j += 1
+        if found_end != -1:
+            for k in range(start, found_end):
+                if chars[k] != "\n":
+                    chars[k] = " "
+            i = found_end
+    return "".join(chars)
+
+
+def _iter_inline_markdown_links(text: str) -> list[tuple[int, str]]:
+    results: list[tuple[int, str]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        idx = text.find("](", i)
+        if idx == -1:
+            break
+        line_no = text.count("\n", 0, idx) + 1
+        j = idx + 2
+        while j < n and text[j] in " \t":
+            j += 1
+        if j >= n:
+            break
+        if text[j] == "<":
+            k = j + 1
+            while k < n and text[k] not in ">\n":
+                k += 2 if text[k] == "\\" and k + 1 < n else 1
+            if k < n and text[k] == ">":
+                results.append((line_no, text[j + 1 : k].strip()))
+                i = k + 1
+                continue
+        k = j
+        paren_depth = 0
+        while k < n:
+            ch = text[k]
+            if ch == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if ch in " \t\r\n":
+                break
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+            k += 1
+        target = text[j:k].strip()
+        if target:
+            results.append((line_no, target))
+        i = max(k, idx + 2)
+    return results
+
+
+def _check_link_target(target: str) -> str | None:
+    cleaned = target.strip()
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned or cleaned.startswith(("#", "/", "./", "../")):
+        return None
+    scheme_match = _SCHEME_RE.match(cleaned)
+    if scheme_match is None:
+        return None
+    scheme = scheme_match.group(1).lower()
+    if scheme == "https":
+        if cleaned.lower().startswith("https://"):
+            return None
+        return f"Malformed https link (missing 'https://'): {cleaned!r}"
+    if scheme == "file":
+        return f"Forbidden file:// URI: {cleaned!r}"
+    return f"Disallowed non-https link scheme '{scheme}:' in {cleaned!r}"
+
+
+def validate_markdown_links(content: str) -> list[str]:
+    """Lint generated Markdown for forbidden file:// URIs and non-https absolute schemes."""
+    errors: list[str] = []
+    seen_errors: set[str] = set()
+    reported_uris: dict[int, list[str]] = {}
+
+    def _record(line_no: int, message: str, uri: str | None = None) -> None:
+        formatted = f"Line {line_no}: {message}"
+        if formatted not in seen_errors:
+            seen_errors.add(formatted)
+            errors.append(formatted)
+        if uri is not None:
+            reported_uris.setdefault(line_no, []).append(uri)
+
+    prose_with_inline_code = _strip_fenced_code_blocks(content)
+    prose = _mask_inline_code_spans(prose_with_inline_code)
+
+    for line_no, target in _iter_inline_markdown_links(prose):
+        err = _check_link_target(target)
+        if err is not None:
+            _record(line_no, err, target)
+
+    for line_no, line in enumerate(prose.splitlines(), start=1):
+        ref_match = _REF_LINK_RE.match(line)
+        if ref_match:
+            target = (ref_match.group(2) or ref_match.group(3) or "").strip()
+            err = _check_link_target(target)
+            if err is not None:
+                _record(line_no, err, target)
+
+        for auto_match in _AUTOLINK_RE.finditer(line):
+            target = auto_match.group(1).strip()
+            err = _check_link_target(target)
+            if err is not None:
+                _record(line_no, err, target)
+
+        for attr_match in _HTML_ATTR_RE.finditer(line):
+            target = (attr_match.group(1) if attr_match.group(1) is not None else attr_match.group(2)).strip()
+            err = _check_link_target(target)
+            if err is not None:
+                _record(line_no, err, target)
+
+    for line_no, line in enumerate(prose_with_inline_code.splitlines(), start=1):
+        already = reported_uris.get(line_no, [])
+        for raw_match in _RAW_FILE_URI_RE.finditer(line):
+            uri = raw_match.group(0)
+            if not any(uri in existing or existing in uri for existing in already):
+                _record(line_no, f"Forbidden file:// URI: {uri!r}", uri)
+
+    for line_no, line in enumerate(prose.splitlines(), start=1):
+        already = reported_uris.get(line_no, [])
+        for raw_match in _RAW_FORBIDDEN_SCHEME_RE.finditer(line):
+            uri = raw_match.group(0)
+            if not any(uri in existing or existing in uri for existing in already):
+                err = _check_link_target(uri)
+                if err is not None:
+                    _record(line_no, err, uri)
+
+    return errors
+
+
+def _snapshot_markdown_files(content_dir: Path) -> dict[Path, bytes]:
+    if not content_dir.is_dir():
+        return {}
+    return {
+        path.resolve(): hashlib.sha256(path.read_bytes()).digest()
+        for path in sorted(content_dir.rglob("*.md"))
+        if path.is_file()
+    }
+
+
+def find_release_posts(site_dir: Path, short_sha: str, *, changed_files: Iterable[Path] | None = None) -> list[Path]:
+    """Verify at least one valid `datagrunt-studio-<shortsha>-*.md` post exists."""
+    expected_prefix = post_filename_prefix(short_sha)
+    blog_dir = (site_dir / "content" / "blog").resolve()
+    if not blog_dir.is_dir():
+        raise ValueError(f"Missing Hugo blog directory: {blog_dir}")
+
+    if changed_files is not None:
+        for path in changed_files:
+            resolved = path.resolve()
+            if resolved.is_relative_to(blog_dir) and resolved.name != "_index.md" and resolved.exists():
+                validate_release_post_filename(resolved, short_sha)
+
+    matches = [
+        candidate.resolve()
+        for candidate in sorted(blog_dir.rglob("*.md"))
+        if candidate.name.startswith(expected_prefix) and len(candidate.stem) > len(expected_prefix)
+    ]
+    if not matches:
+        raise ValueError(f"No release blog post matching '{expected_prefix}*.md' found under {blog_dir}")
+    return matches
+
+
+def validate_site_changes(
+    *,
+    site_dir: Path,
+    short_sha: str,
+    before_snapshot: dict[Path, bytes],
+) -> list[Path]:
+    """Validate all newly created/modified Markdown files under `site_dir/content`."""
+    content_dir = (site_dir / "content").resolve()
+    blog_dir = (content_dir / "blog").resolve()
+    after_snapshot = _snapshot_markdown_files(content_dir)
+    changed_paths = [path for path, digest in after_snapshot.items() if before_snapshot.get(path) != digest]
+
+    find_release_posts(site_dir, short_sha, changed_files=changed_paths)
+
+    all_errors: list[str] = []
+    for md_path in changed_paths:
+        text = md_path.read_text(encoding="utf-8")
+        for err in validate_markdown_links(text):
+            all_errors.append(f"{md_path}: {err}")
+        if blog_dir.is_dir() and md_path.is_relative_to(blog_dir) and md_path.name != "_index.md":
+            for err in validate_frontmatter(text):
+                all_errors.append(f"{md_path}: {err}")
+
+    if all_errors:
+        details = "\n".join(f"  - {err}" for err in all_errors)
+        raise ValueError(f"Generated Studio release notes failed validation:\n{details}")
+
+    return changed_paths
+
+
+def build_system_instructions(
+    short_sha: str,
+    repo_dir: Path,
+    site_dir: Path,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Build hardened system instructions for the Datagrunt Studio release-notes agent."""
+    current = now if now is not None else datetime.now().astimezone()
+    release_timestamp = current.isoformat(timespec="seconds")
+    checked_sha = validate_short_sha(short_sha)
+    blog_dir = expected_blog_dir(site_dir, now=current)
+    filename_prefix = post_filename_prefix(checked_sha)
+
+    return (
+        "You are a technical writer and release coordination agent for Datagrunt Studio.\n"
+        f"The current local date-time is: {release_timestamp}.\n\n"
+        "Your goal is to:\n"
+        "1. Analyze the git diff, file statistics, and commit log of the datagrunt-studio codebase "
+        f"(located at `{repo_dir}`).\n"
+        "2. Identify user-facing features, UI/UX improvements, bug fixes, security hardening, or workflow changes.\n"
+        "3. Update existing Studio documentation under "
+        f"`{site_dir / 'content' / 'docs' / 'studio'}` only if the merged changes alter documented behavior, "
+        "setup commands, or features. Read existing docs before editing.\n"
+        f"4. Write a concise, accurate release notes blog post under `{blog_dir}/`. "
+        f"You MUST use the exact filename prefix `{filename_prefix}<short-kebab-description>.md` "
+        f"(for example `{filename_prefix}smooth-row-filter.md`). CI's idempotency guard and live deployment "
+        f"verifier match `{filename_prefix}*.md`.\n"
+        "   - The blog post MUST have YAML front matter at the top:\n"
+        "     ---\n"
+        '     title: "Datagrunt Studio: <clear, engaging headline>"\n'
+        f"     date: {release_timestamp}\n"
+        "     draft: false\n"
+        '     author: "Martin Graham"\n'
+        '     author_email: "datagrunt@datagrunt.io"\n'
+        '     description: "<clear summary of the merged changes>"\n'
+        '     tags: ["datagrunt-studio", "release-notes", "<other-relevant-tags>"]\n'
+        "     ---\n"
+        '   - REQUIRED TAGS: Always include BOTH `"datagrunt-studio"` and `"release-notes"` in `tags`, '
+        'plus 1-3 accurate topic tags matching the change (such as `"golang"`, `"htmx"`, `"duckdb"`, '
+        '"ui", "sql", "security", "performance", "bug-fix", or "data-engineering").\n'
+        "   - Voice & style: Direct, practical, engineer-to-engineer prose. Avoid em dashes and marketing fluff. "
+        "Include the short commit SHA `"
+        + checked_sha
+        + "` (or PR link on `https://github.com/pmgraham/datagrunt-studio`) in the post body.\n"
+        "5. Output a brief summary of the files created and updated (including their paths).\n"
+        "6. Publish immediately (`draft: false`). Never future-date the post.\n\n"
+        "Hard quality rules (enforced automatically after generation — violations fail the build):\n"
+        "- Links: NEVER emit `file://` URIs, local filesystem paths as links, or `http://`, `ftp://`, or "
+        "`javascript:` URLs. Use only `https://` URLs or site-relative paths (such as `/docs/studio/...`).\n"
+        "- Grounding: State ONLY changes directly supported by the provided git diff, commit log, and files in "
+        f"`{repo_dir}`. Never invent unreleased features or speculate about upstream dependency internals."
+    )
+
+
+async def run_agent(short_sha: str, commit_log: str, file_stat: str, git_diff: str, repo_dir: Path) -> None:
+    """Run the Antigravity SDK Agent to publish Studio release notes to datagrunt-site."""
+    from google.antigravity import Agent, LocalAgentConfig
+    from google.antigravity.hooks import policy
+
+    save_dir = str(repo_dir / ".antigravity_sessions")
+    app_data_dir = str(repo_dir / ".antigravity_brain")
+    site_dir = Path(os.environ.get("DATAGRUNT_SITE_DIR", repo_dir.parent / "datagrunt-site")).resolve()
+
+    os.makedirs(save_dir, exist_ok=True)
+    os.makedirs(app_data_dir, exist_ok=True)
+
+    now = datetime.now().astimezone()
+    system_instructions = build_system_instructions(short_sha=short_sha, repo_dir=repo_dir, site_dir=site_dir, now=now)
+
+    use_vertex = os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
+    gcp_project = os.getenv("GCP_PROJECT")
+    gcp_location = os.getenv("GCP_LOCATION", "us-central1")
+
+    config_kwargs: dict[str, object] = {
+        "model": "gemini-4-hydrogen",
+        "system_instructions": system_instructions,
+        "app_data_dir": app_data_dir,
+        "save_dir": save_dir,
+        "policies": [policy.allow_all()],
+    }
+    if use_vertex:
+        config_kwargs["vertex"] = True
+        if gcp_project:
+            config_kwargs["project"] = gcp_project
+        if gcp_location:
+            config_kwargs["location"] = gcp_location
+
+    config = LocalAgentConfig(**config_kwargs)
+
+    prompt = f"""
+Please write Datagrunt Studio release notes for the merge to main at commit {short_sha}.
+
+--- COMMIT LOG ---
+{commit_log}
+
+--- FILE STATISTICS ---
+{file_stat}
+
+--- FULL GIT DIFF ---
+{git_diff[:_MAX_DIFF_CHARS]}
+"""
+
+    content_dir = site_dir / "content"
+    before_snapshot = _snapshot_markdown_files(content_dir)
+
+    print("[*] Starting Antigravity Agent for Datagrunt Studio...")
+    async with Agent(config) as agent:
+        response = await agent.chat(prompt)
+        async for token in response:
+            print(token, end="", flush=True)
+        print()
+
+        session_file = repo_dir / ".antigravity_latest_session"
+        session_file.write_text(agent.conversation_id, encoding="utf-8")
+
+    if content_dir.is_dir():
+        validate_site_changes(site_dir=site_dir, short_sha=short_sha, before_snapshot=before_snapshot)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--pre-merge-commit",
+        default="HEAD~1",
+        help="Commit/ref before the merge used to compute the diff (default: HEAD~1).",
+    )
+    parser.add_argument(
+        "--short-sha",
+        default="",
+        help="Override 7-char HEAD commit SHA (defaults to `git rev-parse --short=7 HEAD`).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Analyze git diff without calling the Antigravity Agent.",
+    )
+    args = parser.parse_args(argv)
+
+    repo_dir = Path(__file__).resolve().parent.parent
+    if args.short_sha:
+        short_sha = validate_short_sha(args.short_sha)
+    else:
+        rc, out, err = run_command(["git", "rev-parse", "--short=7", "HEAD"], cwd=repo_dir)
+        if rc != 0 or not out:
+            print(f"[!] Error resolving HEAD SHA: {err}", file=sys.stderr)
+            return 1
+        short_sha = validate_short_sha(out)
+
+    pre_merge_commit = validate_git_ref(args.pre_merge_commit)
+    print(f"[*] Datagrunt Studio commit: {short_sha} (diff base: {pre_merge_commit})")
+
+    code_log, commit_log, _ = run_command(["git", "log", f"{pre_merge_commit}..HEAD", "--oneline"], cwd=repo_dir)
+    code_stat, file_stat, _ = run_command(["git", "diff", "--stat", pre_merge_commit, "HEAD"], cwd=repo_dir)
+    code_diff, git_diff, _ = run_command(["git", "diff", pre_merge_commit, "HEAD"], cwd=repo_dir)
+
+    if code_log != 0 or code_diff != 0 or not commit_log:
+        print(f"[!] Falling back to latest commit diff (HEAD~1..HEAD) from {pre_merge_commit}")
+        _, commit_log, _ = run_command(["git", "log", "-n", "1", "--oneline"], cwd=repo_dir)
+        _, file_stat, _ = run_command(["git", "diff", "--stat", "HEAD~1", "HEAD"], cwd=repo_dir)
+        _, git_diff, _ = run_command(["git", "diff", "HEAD~1", "HEAD"], cwd=repo_dir)
+
+    print(f"[*] Commits:\n{commit_log}\n")
+    print(f"[*] File stats:\n{file_stat}\n")
+
+    if args.dry_run:
+        print("[Dry-Run] Git changes analyzed. Exiting.")
+        return 0
+
+    use_vertex = os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
+    if not use_vertex and not os.getenv("GEMINI_API_KEY"):
+        print("[!] Error: GEMINI_API_KEY is not set (or set USE_VERTEX=true with GCP_PROJECT).", file=sys.stderr)
+        return 1
+
+    asyncio.run(
+        run_agent(
+            short_sha=short_sha,
+            commit_log=commit_log,
+            file_stat=file_stat,
+            git_diff=git_diff,
+            repo_dir=repo_dir,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
