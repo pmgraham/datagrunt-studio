@@ -70,6 +70,8 @@
 
   const importDialog = document.getElementById("import-dialog");
   setupDialogFallback(importDialog);
+  const lightboxDialog = document.getElementById("pdf-image-lightbox");
+  setupDialogFallback(lightboxDialog);
 
   // Toast notifications built safely with textContent (never innerHTML).
   function showToast(message, level) {
@@ -142,8 +144,117 @@
     } else if (action === "remove-clean-step") {
       const row = btn.closest("[data-clean-step]");
       if (row) row.remove();
+    } else if (action === "add-rat-field") {
+      const list = document.getElementById("rat-fields-list");
+      const tpl = document.getElementById("rat-field-template");
+      if (list && tpl && tpl.content) {
+        list.appendChild(tpl.content.cloneNode(true));
+      }
+    } else if (action === "remove-rat-field") {
+      const row = btn.closest("[data-rat-field]");
+      const list = document.getElementById("rat-fields-list");
+      if (row && list && list.querySelectorAll("[data-rat-field]").length > 1) {
+        row.remove();
+      }
+    } else if (action === "apply-pdf-preset") {
+      applyPDFPreset(btn.dataset.presetId || "");
+    } else if (action === "open-lightbox" && lightboxDialog) {
+      const img = document.getElementById("lightbox-img");
+      const title = document.getElementById("lightbox-title");
+      const dl = document.getElementById("lightbox-download");
+      const src = btn.dataset.imgSrc || "";
+      if (img && src) {
+        img.src = src;
+        img.alt = btn.dataset.imgTitle || "PDF image preview";
+      }
+      if (title) title.textContent = btn.dataset.imgTitle || "Image Preview";
+      if (dl) dl.href = btn.dataset.imgDownload || src;
+      lightboxDialog.showModal();
+    } else if (action === "close-lightbox" && lightboxDialog) {
+      lightboxDialog.close();
+    } else if (action === "switch-strip") {
+      const strip = btn.closest("#pdf-image-strip");
+      const target = btn.dataset.stripTarget || "pages";
+      if (strip) {
+        strip.querySelectorAll("[data-strip-pane]").forEach((pane) => {
+          pane.hidden = pane.dataset.stripPane !== target;
+        });
+        strip.querySelectorAll('[data-action="switch-strip"]').forEach((tabBtn) => {
+          const active = tabBtn.dataset.stripTarget === target;
+          tabBtn.className = active
+            ? "px-2 py-0.5 rounded text-[11px] font-medium bg-accent-soft text-accent border border-emerald-500/30 cursor-pointer"
+            : "px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer";
+        });
+      }
+    } else if (action === "switch-ref-pane") {
+      const ref = btn.closest("#pdf-extracted-reference");
+      const target = btn.dataset.refTarget || "markdown";
+      if (ref) {
+        ref.querySelectorAll("[data-ref-pane]").forEach((pane) => {
+          pane.hidden = pane.dataset.refPane !== target;
+        });
+        ref.querySelectorAll('[data-action="switch-ref-pane"]').forEach((tabBtn) => {
+          const active = tabBtn.dataset.refTarget === target;
+          tabBtn.className = active
+            ? "px-2 py-0.5 rounded text-[11px] font-medium bg-accent-soft text-accent border border-emerald-500/30 cursor-pointer"
+            : "px-2 py-0.5 rounded text-[11px] font-medium bg-elevated text-ink-secondary border border-subtle hover:text-ink cursor-pointer";
+        });
+      }
+    } else if (action === "switch-rat-output") {
+      const card = btn.closest("#rat-results-card");
+      const target = btn.dataset.ratTarget || "table";
+      if (card) {
+        card.querySelectorAll("[data-rat-out-pane]").forEach((pane) => {
+          pane.hidden = pane.dataset.ratOutPane !== target;
+        });
+        card.querySelectorAll('[data-action="switch-rat-output"]').forEach((tabBtn) => {
+          const active = tabBtn.dataset.ratTarget === target;
+          tabBtn.className = active
+            ? "px-2 py-0.5 rounded text-[11px] font-medium bg-accent-soft text-accent border border-emerald-500/30 cursor-pointer"
+            : "px-2 py-0.5 rounded text-[11px] font-medium text-ink-secondary hover:text-ink border border-transparent cursor-pointer";
+        });
+      }
     }
   });
+
+  function applyPDFPreset(presetId) {
+    const dataEl = document.getElementById("pdf-presets-data");
+    const list = document.getElementById("rat-fields-list");
+    const tpl = document.getElementById("rat-field-template");
+    if (!dataEl || !list || !tpl || !tpl.content) return;
+    let presets = [];
+    try {
+      presets = JSON.parse(dataEl.textContent || "[]");
+    } catch (_) {
+      return;
+    }
+    const chosen = presets.find((p) => p.id === presetId);
+    if (!chosen) return;
+
+    const schemaInput = document.getElementById("rat-schema-name");
+    const promptInput = document.getElementById("rat-prompt");
+    if (schemaInput) schemaInput.value = chosen.schema_name || "ExtractedRecord";
+    if (promptInput) promptInput.value = chosen.prompt || "";
+
+    while (list.firstChild) {
+      list.removeChild(list.firstChild);
+    }
+    for (const f of chosen.fields || []) {
+      const frag = tpl.content.cloneNode(true);
+      const nameEl = frag.querySelector('input[name="field_name"]');
+      const typeEl = frag.querySelector('select[name="field_type"]');
+      const reqEl = frag.querySelector('select[name="field_required"]');
+      const keyEl = frag.querySelector('select[name="field_is_key"]');
+      const descEl = frag.querySelector('input[name="field_description"]');
+      if (nameEl) nameEl.value = f.name || "";
+      if (typeEl) typeEl.value = f.field_type || "str";
+      if (reqEl) reqEl.value = f.required ? "true" : "false";
+      if (keyEl) keyEl.value = f.is_key ? "true" : "false";
+      if (descEl) descEl.value = f.description || "";
+      list.appendChild(frag);
+    }
+    showToast("Applied preset: " + chosen.label, "info");
+  }
 
   // Cmd/Ctrl+Enter inside SQL textarea runs the query.
   document.addEventListener("keydown", (evt) => {

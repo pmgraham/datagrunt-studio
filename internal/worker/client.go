@@ -41,6 +41,16 @@ type Client interface {
 	PageQuery(ctx context.Context, req PageRequest) (PageResponse, error)
 	Export(ctx context.Context, req ExportRequest) (*ExportStream, error)
 	ResetSession(ctx context.Context) ([]Dataset, error)
+
+	ListPDFs(ctx context.Context) (PDFListResponse, error)
+	GetPDF(ctx context.Context, docID string) (PDFDetailResponse, error)
+	ExtractPDF(ctx context.Context, file UploadPart, opts PDFExtractOptions) (PDFExtractResponse, error)
+	DeletePDF(ctx context.Context, docID string) (PDFDeleteResponse, error)
+	IngestPDFTable(ctx context.Context, docID string, tableIdx int) (PDFIngestTableResponse, error)
+	FetchPDFPageImage(ctx context.Context, docID string, pageNum int) (*ExportStream, error)
+	FetchPDFFigureImage(ctx context.Context, docID string, filename string) (*ExportStream, error)
+	ExportPDF(ctx context.Context, docID string, format string) (*ExportStream, error)
+	RationalizePDF(ctx context.Context, docID string, req RationalizeRequest) (RationalizeResponse, error)
 }
 
 // HTTPClient implements Client over loopback HTTP with shared-token authentication.
@@ -273,4 +283,143 @@ func (c *HTTPClient) ResetSession(ctx context.Context) ([]Dataset, error) {
 	}
 	err := c.doJSON(ctx, http.MethodPost, "/session/reset", nil, &out)
 	return out.Datasets, err
+}
+
+func (c *HTTPClient) ListPDFs(ctx context.Context) (PDFListResponse, error) {
+	var out PDFListResponse
+	err := c.doJSON(ctx, http.MethodGet, "/pdf", nil, &out)
+	return out, err
+}
+
+func (c *HTTPClient) GetPDF(ctx context.Context, docID string) (PDFDetailResponse, error) {
+	var out PDFDetailResponse
+	err := c.doJSON(ctx, http.MethodGet, "/pdf/"+url.PathEscape(docID), nil, &out)
+	return out, err
+}
+
+// ExtractPDF streams a PDF upload and extraction parameters to the worker with O(1) memory.
+func (c *HTTPClient) ExtractPDF(ctx context.Context, file UploadPart, opts PDFExtractOptions) (PDFExtractResponse, error) {
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+
+	go func() {
+		defer pw.Close()
+		if opts.OCR != "" {
+			if err := mw.WriteField("ocr", opts.OCR); err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+		}
+		if opts.DPI > 0 {
+			if err := mw.WriteField("dpi", fmt.Sprintf("%d", opts.DPI)); err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+		}
+		if opts.Password != "" {
+			if err := mw.WriteField("password", opts.Password); err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+		}
+		part, err := mw.CreateFormFile("file", file.Filename)
+		if err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		if _, err := io.Copy(part, file.Reader); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		if err := mw.Close(); err != nil {
+			_ = pw.CloseWithError(err)
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/pdf/extract", pr)
+	if err != nil {
+		return PDFExtractResponse{}, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if c.token != "" {
+		req.Header.Set("X-Worker-Token", c.token)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return PDFExtractResponse{}, fmt.Errorf("extract pdf: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return PDFExtractResponse{}, decodeAPIError(resp)
+	}
+	var out PDFExtractResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return PDFExtractResponse{}, fmt.Errorf("decode extract response: %w", err)
+	}
+	return out, nil
+}
+
+func (c *HTTPClient) DeletePDF(ctx context.Context, docID string) (PDFDeleteResponse, error) {
+	var out PDFDeleteResponse
+	err := c.doJSON(ctx, http.MethodDelete, "/pdf/"+url.PathEscape(docID), nil, &out)
+	return out, err
+}
+
+func (c *HTTPClient) IngestPDFTable(ctx context.Context, docID string, tableIdx int) (PDFIngestTableResponse, error) {
+	var out PDFIngestTableResponse
+	path := fmt.Sprintf("/pdf/%s/tables/%d/ingest", url.PathEscape(docID), tableIdx)
+	err := c.doJSON(ctx, http.MethodPost, path, nil, &out)
+	return out, err
+}
+
+func (c *HTTPClient) streamGet(ctx context.Context, path, defaultFilename string) (*ExportStream, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("X-Worker-Token", c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("worker stream %s: %w", path, err)
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		return nil, decodeAPIError(resp)
+	}
+	filename := defaultFilename
+	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+		if _, params, err := mime.ParseMediaType(cd); err == nil && params["filename"] != "" {
+			filename = params["filename"]
+		}
+	}
+	return &ExportStream{
+		Body:        resp.Body,
+		ContentType: resp.Header.Get("Content-Type"),
+		Filename:    filename,
+	}, nil
+}
+
+func (c *HTTPClient) FetchPDFPageImage(ctx context.Context, docID string, pageNum int) (*ExportStream, error) {
+	path := fmt.Sprintf("/pdf/%s/page/%d", url.PathEscape(docID), pageNum)
+	return c.streamGet(ctx, path, fmt.Sprintf("page_%d.png", pageNum))
+}
+
+func (c *HTTPClient) FetchPDFFigureImage(ctx context.Context, docID string, filename string) (*ExportStream, error) {
+	path := fmt.Sprintf("/pdf/%s/figure/%s", url.PathEscape(docID), url.PathEscape(filename))
+	return c.streamGet(ctx, path, filename)
+}
+
+func (c *HTTPClient) ExportPDF(ctx context.Context, docID string, format string) (*ExportStream, error) {
+	path := fmt.Sprintf("/pdf/%s/export?format=%s", url.PathEscape(docID), url.QueryEscape(format))
+	return c.streamGet(ctx, path, "document."+format)
+}
+
+func (c *HTTPClient) RationalizePDF(ctx context.Context, docID string, req RationalizeRequest) (RationalizeResponse, error) {
+	var out RationalizeResponse
+	err := c.doJSON(ctx, http.MethodPost, "/pdf/"+url.PathEscape(docID)+"/rationalize", req, &out)
+	return out, err
 }

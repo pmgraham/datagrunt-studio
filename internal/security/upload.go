@@ -80,3 +80,25 @@ func ValidateUpload(filename string, head []byte) error {
 	}
 	return nil
 }
+
+var pdfMagic = []byte("%PDF-")
+
+// ValidatePDFUpload verifies that an uploaded file is a non-empty .pdf with %PDF- magic bytes.
+//
+// TODO(security): Antivirus/malware scanning and active-content CDR are omitted for
+// single-user local loopback uploads; add a sandboxed scanner if multi-user uploads
+// are introduced.
+func ValidatePDFUpload(filename string, head []byte) error {
+	clean := SanitizeFilename(filename)
+	ext := strings.ToLower(filepath.Ext(clean))
+	if ext != ".pdf" {
+		return fmt.Errorf("unsupported file extension %q (allowed: .pdf)", ext)
+	}
+	if len(head) == 0 {
+		return fmt.Errorf("file %q is empty", clean)
+	}
+	if !bytes.HasPrefix(head, pdfMagic) {
+		return fmt.Errorf("file %q does not have a valid PDF header", clean)
+	}
+	return nil
+}
