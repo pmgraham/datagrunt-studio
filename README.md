@@ -3,73 +3,46 @@
 [![CI](https://github.com/pmgraham/datagrunt-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/pmgraham/datagrunt-studio/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A web UI for exploring, cleaning, and joining CSV/Excel files, powered by the Datagrunt Python library and DuckDB.
+A fast, local-first tabular workbench for exploring, cleaning, joining, and exporting **CSV, TSV, Excel, and Parquet** files in your browser. Built with a **Go + `templ` + HTMX + Tailwind CSS** web server backed by a managed **Python worker** wrapping [Datagrunt](https://github.com/pmgraham/datagrunt) and DuckDB.
+
+## Architecture
+
+- **Go web server (`cmd/studio`, `internal/`)**: Serves the full UI, HTMX HTML fragments, strict CSP/CSRF/upload security middleware, pure Go Clean/Join SQL & Python code generation, and manages the Python worker lifecycle.
+- **Managed Python worker (`worker/`)**: Runs strictly on loopback (`127.0.0.1:<ephemeral>`) behind a random per-launch `X-Worker-Token`. Wraps `datagrunt` for lossless file loading/conversion and a sandboxed DuckDB session engine (`enable_external_access=false`).
+- **Zero Node.js runtime**: Embedded Tailwind CSS (`app.css`) and vendored HTMX (`htmx.min.js`) ship inside the compiled Go binary via `go:embed`.
 
 ## Run Locally
 
-**Prerequisites:** Node.js 22+, [uv](https://docs.astral.sh/uv/) (manages Python 3.10+ for you)
+**Prerequisites:** Go 1.24+, [uv](https://docs.astral.sh/uv/) (manages Python 3.11+)
 
-1. Backend (Datagrunt + DuckDB sidecar):
-   ```
-   cd backend
-   uv sync --extra dev
-   uv run uvicorn app.main:app --reload
-   ```
-2. Frontend (in a second terminal):
-   ```
-   npm ci
-   npm run dev
-   ```
-3. Open http://localhost:3000 (the UI proxies to the backend at `BACKEND_URL`, default `http://127.0.0.1:8000`).
+```bash
+make worker-sync
+make dev
+```
+
+Open http://127.0.0.1:3000. The Go server automatically starts and stops the Python worker for you.
 
 ## Run with Containers
 
-Prod-like runs of the built app. For day-to-day development, use "Run
-Locally" above.
+`make up` builds a single container image (Go binary + `uv`/Python worker together) and publishes **only** `127.0.0.1:3000`:
 
-`make up` works on any machine: it uses [Apple
-Container](https://github.com/apple/container) when its `container` CLI is
-installed (macOS), otherwise Docker Compose.
+```bash
+make up       # build and start container (Apple Container on macOS or Docker Compose)
+make logs     # follow container logs
+make status   # check container status
+make down     # stop and remove container
+```
 
-    make up      # build images as needed (slow the first time; cached after),
-                 # stage credentials, start backend & frontend; UI at http://localhost:3000
-    make logs    # print logs
-    make down    # stop and remove
-    make status  # list containers
-    make build   # build the images without starting anything
+## Development & Test Gates
 
-Optional config: `cp .env.example .env` and fill in `GEMINI_API_KEY` (AI
-PDF parsing). GCS import needs no configuration — if you have run `gcloud
-auth application-default login`, `make up` automatically stages a
-container-readable copy of your credentials in `.container-secrets/`
-(gitignored; refreshed on every `make up`). Set `GOOGLE_ADC_FILE` in
-`.env` only if your ADC file lives somewhere non-standard.
+```bash
+make test     # Go (-race) + Python worker pytest
+make lint     # go vet + ruff check & format check
+make smoke    # build binary and run live loopback smoke test
+make templ    # regenerate *_templ.go after editing .templ files
+make css      # rebuild internal/ui/static/app.css with Tailwind standalone CLI
+```
 
-**Local Ollama** (the AI PDF Extractor's "Use local LLM" option): `make up`
-points the backend container at the host's Ollama daemon automatically —
-but from a container, `localhost` is the container itself, so the *host*
-daemon must listen on a non-loopback interface for the container to reach
-it: start it with `OLLAMA_HOST=0.0.0.0 ollama serve` (native runs need no
-such step). Set `OLLAMA_HOST` in `.env` only if your daemon lives at a
-non-default address.
+## Security
 
-**macOS / Apple Container one-time setup:** `container system start` (add
-`--enable-kernel-install` if it reports no kernel is configured). Startup
-after the first build takes only a few seconds — the images boot as
-lightweight VMs. Backend data persists in `.container-data/` between runs.
-
-**Docker hosts:** prefer `make up` over raw `docker compose up` so
-credentials get staged — a raw `docker compose up` mounts an empty
-`/secrets` and GCS import stays disabled until you run `make up` (or
-`make stage-adc`). The same `docker-compose.yml` doubles as the deploy config for a
-generic Docker host. Images are standard OCI: `backend/Dockerfile`
-(FastAPI, port 8000) and `Dockerfile` (Next.js standalone, port 3000,
-expects `BACKEND_URL`).
-
-## Test
-    npm test                          # frontend
-    cd backend && uv run pytest -q    # backend
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and test gates, and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+Datagrunt Studio binds to `127.0.0.1` by default, stores session files in a `0700` XDG data directory, sandboxes DuckDB (`enable_external_access=false`, `lock_configuration=true`), enforces strict CSP (`script-src 'self' 'nonce-...'`), CSRF tokens + `Sec-Fetch-Site`/`Origin` checks, and magic-byte upload validation. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.

@@ -1,28 +1,40 @@
-# Build stage: install all deps (next build needs devDependencies) and build.
-FROM node:22-alpine AS builder
+# syntax=docker/dockerfile:1
 
-WORKDIR /build
-# package-lock.json is committed (app convention, #18); npm ci fails loudly
-# if it is missing or stale.
-COPY package.json package-lock.json ./
-RUN npm ci
+FROM golang:1.25-bookworm AS go-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/studio ./cmd/studio
 
-COPY . .
-ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build
+FROM python:3.12-slim-bookworm AS runtime
+COPY --from=ghcr.io/astral-sh/uv:0.10.7 /uv /uvx /usr/local/bin/
 
-# Runtime stage: standalone server only (~ the .next/standalone tree).
-FROM node:22-alpine
+RUN useradd --create-home --uid 10001 studio \
+    && mkdir -p /app /data \
+    && chown -R studio:studio /app /data \
+    && chmod 0700 /data
 
-WORKDIR /srv
-ENV NODE_ENV=production \
-    PORT=3000 \
-    HOSTNAME=0.0.0.0 \
-    NEXT_TELEMETRY_DISABLED=1
+WORKDIR /app
+COPY --chown=studio:studio worker/pyproject.toml ./worker/
+COPY --chown=studio:studio worker/studio_worker ./worker/studio_worker
+COPY --chown=studio:studio seed ./seed
+COPY --from=go-builder --chown=studio:studio /out/studio /app/studio
 
-COPY --from=builder --chown=node:node /build/.next/standalone ./
-COPY --from=builder --chown=node:node /build/.next/static ./.next/static
+USER studio
+RUN cd /app/worker && uv sync --no-dev
 
-USER node
+ENV STUDIO_HOST=0.0.0.0 \
+    STUDIO_PORT=3000 \
+    STUDIO_ALLOW_NON_LOOPBACK=1 \
+    STUDIO_DATA_DIR=/data \
+    STUDIO_WORKER_DIR=/app/worker \
+    STUDIO_SEED_DIR=/app/seed
+
 EXPOSE 3000
-CMD ["node", "server.js"]
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
+    CMD /app/worker/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"
+
+ENTRYPOINT ["/app/studio"]

@@ -1,0 +1,498 @@
+"""Internal FastAPI worker serving Datagrunt + DuckDB operations to the Go frontend."""
+
+from __future__ import annotations
+
+import hmac
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Literal
+
+import datagrunt
+import duckdb
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+
+from studio_worker import datagrunt_service as svc
+from studio_worker.config import Settings
+from studio_worker.error_reporting import http_error
+from studio_worker.query_engine import ExportWriteError
+from studio_worker.session import StudioSession
+from studio_worker.session_registry import Dataset
+
+_STAGED_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_UPLOAD_CHUNK_BYTES = 64 * 1024
+
+
+class ColumnDTO(BaseModel):
+    name: str
+    type: str
+
+
+class DatasetDTO(BaseModel):
+    id: str
+    name: str
+    source_type: str
+    table: str
+    short_table: str
+    columns: list[ColumnDTO]
+    row_count: int
+    sheet: str | None = None
+    schema_name: str = "imported"
+
+
+class StagedPreviewEntry(BaseModel):
+    staged_id: str
+    filename: str
+    source_type: str
+    sheets: list[str] | None = None
+    columns: list[str]
+    columns_normalized: list[str]
+    rows: list[list[str]]
+
+
+class StagedPreviewRequest(BaseModel):
+    sheet: str | None = None
+    skip_rows: int = Field(default=0, ge=0, le=500)
+    has_header: bool = True
+
+
+class SheetReadOption(BaseModel):
+    skip_rows: int = Field(default=0, ge=0, le=500)
+    has_header: bool = True
+
+
+class ConfirmFileItem(BaseModel):
+    staged_id: str
+    filename: str
+    sheets: list[str] | None = None
+    normalize_columns: bool = False
+    force_text: bool = True
+    schema_name: str = "imported"
+    skip_rows: int = Field(default=0, ge=0, le=500)
+    has_header: bool = True
+    sheet_options: dict[str, SheetReadOption] = Field(default_factory=dict)
+
+
+class ConfirmImportRequest(BaseModel):
+    items: list[ConfirmFileItem]
+
+
+class CastRequest(BaseModel):
+    column: str
+    type: str
+    lenient: bool = False
+
+
+class SchemaMoveRequest(BaseModel):
+    schema_name: str
+
+
+class QueryRequest(BaseModel):
+    sql: str
+    limit: int = Field(default=200, ge=1, le=2000)
+    materialize_as: str | None = None
+
+
+class PageRequest(BaseModel):
+    sql: str
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, ge=1, le=200)
+    search: str | None = None
+    sort_column: str | None = None
+    sort_direction: Literal["asc", "desc"] = "asc"
+
+
+class ExportRequest(BaseModel):
+    sql: str | None = None
+    dataset_id: str | None = None
+    format: Literal["csv", "parquet", "json"] = "csv"
+    filename: str = "export"
+
+
+def _to_dto(ds: Dataset) -> DatasetDTO:
+    parts = ds.table.split(".")
+    short = ".".join(parts[1:]) if len(parts) == 3 else ds.table
+    return DatasetDTO(
+        id=ds.id,
+        name=ds.name,
+        source_type=ds.source_type,
+        table=ds.table,
+        short_table=short,
+        columns=[ColumnDTO(name=c.name, type=c.type) for c in ds.columns],
+        row_count=ds.row_count,
+        sheet=ds.sheet,
+        schema_name=ds.schema_name,
+    )
+
+
+def _safe_basename(raw: str | None) -> str:
+    name = Path(raw or "upload.csv").name
+    cleaned = _SAFE_FILENAME_RE.sub("_", name).strip("._")
+    return cleaned or "upload.csv"
+
+
+def _cleanup_paths(*paths: Path) -> None:
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    session = StudioSession(settings=settings)
+    app = FastAPI(title="Datagrunt Studio Worker", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.session = session
+
+    # Enforce per-launch shared bearer token on all non-health endpoints.
+    token = session.settings.worker_token
+
+    @app.middleware("http")
+    async def require_worker_token(request: Request, call_next):
+        if token and request.url.path != "/health":
+            provided = request.headers.get("x-worker-token", "")
+            if not hmac.compare_digest(provided, token):
+                return JSONResponse({"detail": "Unauthorized worker request."}, status_code=401)
+        return await call_next(request)
+
+    def _staged_path(staged_id: str) -> Path | None:
+        if not _STAGED_ID_RE.match(staged_id):
+            return None
+        staged_dir = session.upload_dir / "staged"
+        if not staged_dir.exists():
+            return None
+        matches = list(staged_dir.glob(f"{staged_id}.*"))
+        if not matches:
+            return None
+        resolved = matches[0].resolve()
+        root = staged_dir.resolve()
+        if not str(resolved).startswith(str(root) + "/"):
+            return None
+        return resolved
+
+    def _all_dtos() -> list[dict[str, Any]]:
+        return [_to_dto(ds).model_dump() for ds in session.registry.list()]
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "datagrunt_version": getattr(datagrunt, "__version__", "unknown")}
+
+    @app.get("/datasets")
+    def list_datasets() -> dict[str, Any]:
+        return {"datasets": _all_dtos()}
+
+    @app.post("/datasets/stage")
+    async def stage_uploads(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+        if not files:
+            raise HTTPException(status_code=400, detail="No files provided.")
+        staged_dir = session.upload_dir / "staged"
+        staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        entries: list[dict[str, Any]] = []
+        max_bytes = session.settings.max_upload_bytes
+        for upload in files:
+            safe_name = _safe_basename(upload.filename)
+            ext = Path(safe_name).suffix.lower()
+            if ext not in svc.ALLOWED_EXTENSIONS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported file type {ext!r}. Allowed: {', '.join(sorted(svc.ALLOWED_EXTENSIONS))}",
+                )
+            staged_id = uuid.uuid4().hex
+            dest = staged_dir / f"{staged_id}{ext}"
+            written = 0
+            try:
+                with dest.open("wb") as fh:
+                    while True:
+                        chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise HTTPException(status_code=413, detail="Uploaded file exceeds size limit.")
+                        fh.write(chunk)
+                dest.chmod(0o600)
+                preview = svc.preview_file(dest, max_uncompressed_bytes=session.settings.max_uncompressed_bytes)
+            except HTTPException:
+                dest.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                dest.unlink(missing_ok=True)
+                raise http_error(400, f"Could not preview {safe_name}", exc) from exc
+
+            entries.append(
+                StagedPreviewEntry(
+                    staged_id=staged_id,
+                    filename=safe_name,
+                    source_type=preview["source_type"],
+                    sheets=preview["sheets"],
+                    columns=preview["columns"],
+                    columns_normalized=preview["columns_normalized"],
+                    rows=preview["rows"],
+                ).model_dump()
+            )
+        return {"files": entries}
+
+    @app.post("/datasets/staged/{staged_id}/preview")
+    def preview_staged(staged_id: str, req: StagedPreviewRequest) -> dict[str, Any]:
+        dest = _staged_path(staged_id)
+        if dest is None:
+            raise HTTPException(status_code=404, detail="Staged file not found.")
+        opts = svc.ReadOptions(skip_rows=req.skip_rows, has_header=req.has_header)
+        try:
+            return svc.preview_with_options(
+                dest,
+                options=opts,
+                sheet=req.sheet,
+                max_uncompressed_bytes=session.settings.max_uncompressed_bytes,
+            )
+        except Exception as exc:
+            raise http_error(400, "Could not preview file with those options", exc) from exc
+
+    @app.post("/datasets/confirm")
+    def confirm_import(req: ConfirmImportRequest) -> dict[str, Any]:
+        if not req.items:
+            raise HTTPException(status_code=400, detail="No files selected to import.")
+        imported_ids: list[str] = []
+        for item in req.items:
+            dest = _staged_path(item.staged_id)
+            if dest is None:
+                raise HTTPException(status_code=404, detail=f"Staged file {item.staged_id} not found.")
+            safe_name = _safe_basename(item.filename)
+            ext = dest.suffix.lower()
+            try:
+                if ext in (".xlsx", ".xls"):
+                    sheet_opts = {
+                        k: svc.ReadOptions(skip_rows=v.skip_rows, has_header=v.has_header)
+                        for k, v in item.sheet_options.items()
+                    }
+                    if not sheet_opts and (item.skip_rows > 0 or not item.has_header):
+                        default_opt = svc.ReadOptions(skip_rows=item.skip_rows, has_header=item.has_header)
+                        target_sheets = item.sheets or svc.list_excel_sheets(dest)
+                        sheet_opts = {s: default_opt for s in target_sheets}
+                    results = svc.parse_excel(
+                        dest,
+                        session.parquet_dir,
+                        sheets=item.sheets,
+                        normalize_columns=item.normalize_columns,
+                        sheet_options=sheet_opts,
+                        max_uncompressed_bytes=session.settings.max_uncompressed_bytes,
+                    )
+                    for res in results:
+                        ds = session.registry.add_from_parquet(
+                            safe_name,
+                            "excel",
+                            res.parquet_path,
+                            sheet=res.sheet,
+                            schema_name=item.schema_name,
+                            force_text=item.force_text,
+                        )
+                        imported_ids.append(ds.id)
+                elif ext == ".parquet":
+                    res = svc.parse_parquet(dest, session.parquet_dir, normalize_columns=item.normalize_columns)
+                    ds = session.registry.add_from_parquet(
+                        safe_name,
+                        "parquet",
+                        res.parquet_path,
+                        schema_name=item.schema_name,
+                        force_text=item.force_text,
+                    )
+                    imported_ids.append(ds.id)
+                else:
+                    opts = svc.ReadOptions(skip_rows=item.skip_rows, has_header=item.has_header)
+                    res = svc.parse_csv(
+                        dest,
+                        session.parquet_dir,
+                        normalize_columns=item.normalize_columns,
+                        options=opts,
+                    )
+                    ds = session.registry.add_from_parquet(
+                        safe_name,
+                        svc.detect_source_type(dest),
+                        res.parquet_path,
+                        schema_name=item.schema_name,
+                        force_text=item.force_text,
+                    )
+                    imported_ids.append(ds.id)
+            except Exception as exc:
+                raise http_error(400, f"Could not import {safe_name}", exc) from exc
+            finally:
+                dest.unlink(missing_ok=True)
+        return {"datasets": _all_dtos(), "imported_ids": imported_ids}
+
+    @app.delete("/datasets/{dataset_id}")
+    def delete_dataset(dataset_id: str) -> dict[str, Any]:
+        if not session.registry.remove(dataset_id):
+            raise HTTPException(status_code=404, detail="Dataset not found.")
+        return {"datasets": _all_dtos()}
+
+    @app.post("/datasets/{dataset_id}/cast")
+    def cast_column(dataset_id: str, req: CastRequest) -> dict[str, Any]:
+        ds = session.registry.get(dataset_id)
+        if ds is None:
+            raise HTTPException(status_code=404, detail="Dataset not found.")
+        try:
+            res = session.engine.cast_column(ds.table, req.column, req.type, req.lenient)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except duckdb.Error as exc:
+            raise http_error(400, "Could not cast column", exc) from exc
+        updated = session.registry.refresh(dataset_id)
+        return {
+            "ok": res.ok,
+            "failing_count": res.failing_count,
+            "example": res.example,
+            "nulled_count": res.nulled_count,
+            "dataset": _to_dto(updated).model_dump() if updated else None,
+            "datasets": _all_dtos(),
+        }
+
+    @app.post("/datasets/{dataset_id}/schema")
+    def move_schema(dataset_id: str, req: SchemaMoveRequest) -> dict[str, Any]:
+        try:
+            updated = session.registry.move_schema(dataset_id, req.schema_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except duckdb.Error as exc:
+            raise http_error(400, "Could not move dataset schema", exc) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Dataset not found.")
+        return {"dataset": _to_dto(updated).model_dump(), "datasets": _all_dtos()}
+
+    @app.post("/query")
+    def run_query(req: QueryRequest) -> dict[str, Any]:
+        sql = req.sql.strip()
+        if not sql:
+            raise HTTPException(status_code=400, detail="SQL query cannot be empty.")
+        t0 = time.perf_counter()
+        try:
+            stmts = session.engine.run_statements(sql, limit=min(req.limit, session.settings.result_row_cap))
+        except Exception as exc:
+            raise http_error(400, "Could not execute SQL", exc) from exc
+        materialized: dict[str, Any] | None = None
+        if req.materialize_as and req.materialize_as.strip():
+            last_select = next((s for s in reversed(stmts) if s.has_result_set and not s.error), None)
+            if last_select is None:
+                raise HTTPException(status_code=400, detail="Materialize requires a valid SELECT statement.")
+            try:
+                ds = session.registry.add_materialized(req.materialize_as.strip(), last_select.statement)
+                materialized = _to_dto(ds).model_dump()
+            except Exception as exc:
+                raise http_error(400, "Could not materialize table", exc) from exc
+        session.registry.sync_unregistered()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "duration_ms": elapsed_ms,
+            "statements": [
+                {
+                    "statement": s.statement,
+                    "columns": s.columns,
+                    "column_types": s.column_types,
+                    "rows": s.rows,
+                    "truncated": s.truncated,
+                    "has_result_set": s.has_result_set,
+                    "error": s.error,
+                    "detail": s.detail,
+                }
+                for s in stmts
+            ],
+            "materialized": materialized,
+            "datasets": _all_dtos(),
+        }
+
+    @app.post("/page")
+    def page_rows(req: PageRequest) -> dict[str, Any]:
+        sql = req.sql.strip()
+        if not sql:
+            raise HTTPException(status_code=400, detail="SQL query cannot be empty.")
+        t0 = time.perf_counter()
+        try:
+            res = session.engine.page(
+                sql,
+                offset=req.offset,
+                limit=min(req.limit, session.settings.result_row_cap),
+                search=req.search,
+                sort_column=req.sort_column,
+                sort_direction=req.sort_direction,
+            )
+        except duckdb.Error as exc:
+            raise http_error(400, "Could not page query results", exc) from exc
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {
+            "columns": res.columns,
+            "column_types": res.column_types,
+            "rows": res.rows,
+            "total": res.total,
+            "offset": req.offset,
+            "limit": req.limit,
+            "duration_ms": elapsed_ms,
+        }
+
+    @app.post("/export")
+    def export_data(req: ExportRequest):
+        if req.dataset_id:
+            ds = session.registry.get(req.dataset_id)
+            if ds is None:
+                raise HTTPException(status_code=404, detail="Dataset not found.")
+            source_sql = session.engine.table_select_sql(ds.table)
+            default_stem = Path(ds.name).stem
+        elif req.sql and req.sql.strip():
+            source_sql = req.sql.strip()
+            default_stem = "query_export"
+        else:
+            raise HTTPException(status_code=400, detail="Provide either sql or dataset_id.")
+
+        safe_stem = _SAFE_FILENAME_RE.sub("_", Path(req.filename or default_stem).stem).strip("._") or default_stem
+        export_id = uuid.uuid4().hex
+        session.export_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        pq_path = session.export_dir / f"{export_id}.parquet"
+        out_path = pq_path
+        cleanup: list[Path] = [pq_path]
+        try:
+            session.engine.export_parquet(source_sql, pq_path)
+            if req.format == "csv":
+                out_path = session.export_dir / f"{export_id}.csv"
+                cleanup.append(out_path)
+                svc.parquet_to_csv(pq_path, out_path)
+                media_type = "text/csv; charset=utf-8"
+                ext = "csv"
+            elif req.format == "json":
+                out_path = session.export_dir / f"{export_id}.json"
+                cleanup.append(out_path)
+                svc.parquet_to_json(pq_path, out_path)
+                media_type = "application/json"
+                ext = "json"
+            else:
+                media_type = "application/vnd.apache.parquet"
+                ext = "parquet"
+        except ExportWriteError as exc:
+            _cleanup_paths(*cleanup)
+            raise http_error(500, "Export failed while writing output", exc) from exc
+        except duckdb.Error as exc:
+            _cleanup_paths(*cleanup)
+            raise http_error(400, "Export query failed", exc) from exc
+        except Exception as exc:
+            _cleanup_paths(*cleanup)
+            raise http_error(500, "Export conversion failed", exc) from exc
+
+        return FileResponse(
+            path=str(out_path),
+            media_type=media_type,
+            filename=f"{safe_stem}.{ext}",
+            background=BackgroundTask(_cleanup_paths, *cleanup),
+        )
+
+    @app.post("/session/reset")
+    def reset_session() -> dict[str, Any]:
+        session.seed()
+        return {"datasets": _all_dtos()}
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,204 @@
+"""Worker API, Datagrunt ingest, DuckDB paging/cast/export, and auth tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import duckdb
+import pytest
+from fastapi.testclient import TestClient
+
+from studio_worker.config import Settings
+from studio_worker.main import create_app
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SEED_DIR = Path(__file__).resolve().parent.parent.parent / "seed"
+TOKEN = "test-worker-secret-token-1234567890"
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> TestClient:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    settings = Settings(data_dir=data_dir, seed_dir=SEED_DIR, worker_token=TOKEN)
+    app = create_app(settings=settings)
+    with TestClient(app) as tc:
+        yield tc
+    app.state.session.close()
+
+
+def _headers() -> dict[str, str]:
+    return {"X-Worker-Token": TOKEN}
+
+
+def test_health_and_token_auth(client: TestClient) -> None:
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    assert client.get("/datasets").status_code == 401
+    assert client.get("/datasets", headers={"X-Worker-Token": "wrong"}).status_code == 401
+
+    res = client.get("/datasets", headers=_headers())
+    assert res.status_code == 200
+    names = {d["name"] for d in res.json()["datasets"]}
+    assert "raw_sales_data.csv" in names
+    assert "region_master.csv" in names
+    assert "q4_forecast.xlsx" in names
+
+
+def test_stage_preview_confirm_csv_with_preamble(client: TestClient) -> None:
+    preamble = (FIXTURES / "preamble.csv").read_bytes()
+    stage = client.post(
+        "/datasets/stage",
+        headers=_headers(),
+        files={"files": ("preamble.csv", preamble, "text/csv")},
+    )
+    assert stage.status_code == 200
+    entry = stage.json()["files"][0]
+    staged_id = entry["staged_id"]
+
+    # Re-preview skipping 3 preamble lines (Quarterly Report / Generated / blank)
+    reprev = client.post(
+        f"/datasets/staged/{staged_id}/preview",
+        headers=_headers(),
+        json={"skip_rows": 3, "has_header": True},
+    )
+    assert reprev.status_code == 200
+    assert reprev.json()["columns"] == ["name", "amount"]
+
+    confirm = client.post(
+        "/datasets/confirm",
+        headers=_headers(),
+        json={
+            "items": [
+                {
+                    "staged_id": staged_id,
+                    "filename": "preamble.csv",
+                    "normalize_columns": True,
+                    "force_text": True,
+                    "skip_rows": 3,
+                    "has_header": True,
+                }
+            ]
+        },
+    )
+    assert confirm.status_code == 200
+    assert len(confirm.json()["imported_ids"]) == 1
+
+
+def test_stage_and_confirm_parquet_and_excel(client: TestClient, tmp_path: Path) -> None:
+    # Create a small parquet fixture
+    pq_file = tmp_path / "metrics.parquet"
+    con = duckdb.connect(":memory:")
+    con.execute(
+        f"COPY (SELECT 1 AS id, 'alpha' AS label UNION ALL SELECT 2, 'beta') TO '{pq_file.as_posix()}' (FORMAT PARQUET)"
+    )
+    con.close()
+
+    stage = client.post(
+        "/datasets/stage",
+        headers=_headers(),
+        files=[
+            ("files", ("metrics.parquet", pq_file.read_bytes(), "application/octet-stream")),
+            ("files", ("two_sheets.xlsx", (FIXTURES / "two_sheets.xlsx").read_bytes(), "application/octet-stream")),
+        ],
+    )
+    assert stage.status_code == 200
+    files = stage.json()["files"]
+    assert len(files) == 2
+    assert files[0]["source_type"] == "parquet"
+    assert files[1]["source_type"] == "excel"
+    assert len(files[1]["sheets"]) == 2
+
+    confirm = client.post(
+        "/datasets/confirm",
+        headers=_headers(),
+        json={
+            "items": [
+                {
+                    "staged_id": files[0]["staged_id"],
+                    "filename": "metrics.parquet",
+                    "force_text": False,
+                },
+                {
+                    "staged_id": files[1]["staged_id"],
+                    "filename": "two_sheets.xlsx",
+                    "sheets": files[1]["sheets"][:1],
+                },
+            ]
+        },
+    )
+    assert confirm.status_code == 200
+    assert len(confirm.json()["imported_ids"]) == 2
+
+
+def test_query_materialize_page_cast_schema_and_export(client: TestClient) -> None:
+    datasets = client.get("/datasets", headers=_headers()).json()["datasets"]
+    sales = next(d for d in datasets if d["name"] == "raw_sales_data.csv")
+
+    # Query + materialize
+    q = client.post(
+        "/query",
+        headers=_headers(),
+        json={"sql": f"SELECT * FROM {sales['short_table']}", "materialize_as": "sales_copy"},
+    )
+    assert q.status_code == 200
+    body = q.json()
+    assert body["materialized"]["short_table"] == "transformed.sales_copy"
+    mat_id = body["materialized"]["id"]
+
+    # Page with search + sort
+    col0 = sales["columns"][0]["name"]
+    paged = client.post(
+        "/page",
+        headers=_headers(),
+        json={
+            "sql": f"SELECT * FROM {sales['short_table']}",
+            "offset": 0,
+            "limit": 5,
+            "sort_column": col0,
+            "sort_direction": "desc",
+        },
+    )
+    assert paged.status_code == 200
+    assert paged.json()["total"] == sales["row_count"]
+    assert len(paged.json()["column_types"]) == len(sales["columns"])
+
+    # Move schema
+    moved = client.post(
+        f"/datasets/{mat_id}/schema",
+        headers=_headers(),
+        json={"schema_name": "curated"},
+    )
+    assert moved.status_code == 200
+    assert moved.json()["dataset"]["schema_name"] == "curated"
+
+    # Cast column (lenient fallback check)
+    cast = client.post(
+        f"/datasets/{mat_id}/cast",
+        headers=_headers(),
+        json={"column": col0, "type": "VARCHAR", "lenient": False},
+    )
+    assert cast.status_code == 200
+    assert cast.json()["ok"] is True
+
+    # Export CSV, Parquet, JSON
+    for fmt in ("csv", "parquet", "json"):
+        exp = client.post(
+            "/export",
+            headers=_headers(),
+            json={"dataset_id": mat_id, "format": fmt, "filename": "sales_copy"},
+        )
+        assert exp.status_code == 200
+        assert len(exp.content) > 0
+        assert "attachment;" in exp.headers.get("content-disposition", "")
+
+    # Delete and reset
+    deleted = client.delete(f"/datasets/{mat_id}", headers=_headers())
+    assert deleted.status_code == 200
+    assert all(d["id"] != mat_id for d in deleted.json()["datasets"])
+
+    reset = client.post("/session/reset", headers=_headers())
+    assert reset.status_code == 200
+    assert len(reset.json()["datasets"]) >= 3

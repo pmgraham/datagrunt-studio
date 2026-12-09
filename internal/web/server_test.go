@@ -1,0 +1,232 @@
+package web_test
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pmgraham/datagrunt-studio/internal/config"
+	"github.com/pmgraham/datagrunt-studio/internal/web"
+	"github.com/pmgraham/datagrunt-studio/internal/worker"
+)
+
+type fakeWorker struct {
+	datasets []worker.Dataset
+}
+
+func (f *fakeWorker) Health(_ context.Context) (worker.HealthInfo, error) {
+	return worker.HealthInfo{Status: "ok", DatagruntVersion: "5.7.0"}, nil
+}
+
+func (f *fakeWorker) ListDatasets(_ context.Context) ([]worker.Dataset, error) {
+	return f.datasets, nil
+}
+
+func (f *fakeWorker) StageFiles(_ context.Context, files []worker.UploadPart) ([]worker.StagedFile, error) {
+	out := make([]worker.StagedFile, 0, len(files))
+	for _, p := range files {
+		_, _ = io.Copy(io.Discard, p.Reader)
+		out = append(out, worker.StagedFile{
+			StagedID:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Filename:          p.Filename,
+			SourceType:        "csv",
+			Columns:           []string{"id", "name"},
+			ColumnsNormalized: []string{"id", "name"},
+			Rows:              [][]string{{"1", "alpha"}},
+		})
+	}
+	return out, nil
+}
+
+func (f *fakeWorker) PreviewStaged(_ context.Context, _ string, _ worker.StagedPreviewRequest) (worker.StagedPreview, error) {
+	return worker.StagedPreview{Columns: []string{"id"}, Rows: [][]string{{"1"}}}, nil
+}
+
+func (f *fakeWorker) ConfirmImport(_ context.Context, _ []worker.ConfirmItem) (worker.ConfirmResponse, error) {
+	return worker.ConfirmResponse{Datasets: f.datasets, ImportedIDs: []string{"ds1"}}, nil
+}
+
+func (f *fakeWorker) DeleteDataset(_ context.Context, _ string) ([]worker.Dataset, error) {
+	return nil, nil
+}
+
+func (f *fakeWorker) CastColumn(_ context.Context, _ string, _ worker.CastRequest) (worker.CastResponse, error) {
+	return worker.CastResponse{OK: true, Datasets: f.datasets}, nil
+}
+
+func (f *fakeWorker) MoveSchema(_ context.Context, _ string, _ string) ([]worker.Dataset, error) {
+	return f.datasets, nil
+}
+
+func (f *fakeWorker) RunQuery(_ context.Context, req worker.QueryRequest) (worker.QueryResponse, error) {
+	return worker.QueryResponse{
+		DurationMS: 2.5,
+		Statements: []worker.QueryStatement{{
+			Statement:    req.SQL,
+			Columns:      []string{"id", "sku"},
+			ColumnTypes:  []string{"INTEGER", "VARCHAR"},
+			Rows:         [][]any{{1, "<script>alert(1)</script>"}},
+			HasResultSet: true,
+		}},
+		Datasets: f.datasets,
+	}, nil
+}
+
+func (f *fakeWorker) PageQuery(_ context.Context, req worker.PageRequest) (worker.PageResponse, error) {
+	return worker.PageResponse{
+		Columns:     []string{"id", "sku"},
+		ColumnTypes: []string{"INTEGER", "VARCHAR"},
+		Rows:        [][]any{{1, "<script>alert(1)</script>"}},
+		Total:       1,
+		Offset:      req.Offset,
+		Limit:       req.Limit,
+		DurationMS:  1.4,
+	}, nil
+}
+
+func (f *fakeWorker) Export(_ context.Context, req worker.ExportRequest) (*worker.ExportStream, error) {
+	return &worker.ExportStream{
+		Body:        io.NopCloser(strings.NewReader("id,sku\n1,test\n")),
+		ContentType: "text/csv; charset=utf-8",
+		Filename:    req.Filename + "." + req.Format,
+	}, nil
+}
+
+func (f *fakeWorker) ResetSession(_ context.Context) ([]worker.Dataset, error) {
+	return f.datasets, nil
+}
+
+func newTestServer() (*web.Server, *http.Cookie) {
+	fw := &fakeWorker{
+		datasets: []worker.Dataset{{
+			ID:         "ds1",
+			Name:       "raw_sales_data.csv",
+			SourceType: "csv",
+			Table:      "session.imported.raw_sales_data",
+			ShortTable: "imported.raw_sales_data",
+			Columns:    []worker.Column{{Name: "id", Type: "INTEGER"}, {Name: "sku", Type: "VARCHAR"}},
+			RowCount:   1,
+			SchemaName: "imported",
+		}},
+	}
+	cfg := config.Config{
+		Host:           "127.0.0.1",
+		Port:           3000,
+		MaxUploadBytes: 10 * 1024 * 1024,
+		QueryTimeout:   5 * time.Second,
+		IngestTimeout:  10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	return srv, rec.Result().Cookies()[0]
+}
+
+func TestHomeRendersEscapedHTMLAndStrictHeaders(t *testing.T) {
+	srv, _ := newTestServer()
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Datagrunt Studio") {
+		t.Fatal("missing app title")
+	}
+	// Verify templ auto-escaped untrusted database cell content (XSS prevention).
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatal("untrusted cell content was NOT HTML-escaped!")
+	}
+	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatal("expected escaped cell content in rendered table")
+	}
+	if !strings.Contains(body, `id="sql-schema-data"`) || !strings.Contains(body, `"imported.raw_sales_data"`) {
+		t.Fatal("expected SQL autocomplete schema catalog JSON in page")
+	}
+	if !strings.Contains(body, "SELECT *\nFROM imported.raw_sales_data") {
+		t.Fatal("expected stacked SELECT *\\nFROM imported.raw_sales_data default query")
+	}
+	if !strings.Contains(body, `id="sql-autocomplete"`) {
+		t.Fatal("expected SQL autocomplete listbox in page")
+	}
+}
+
+func TestQueryRunAndExportEnforceCSRFAndDownloadHeaders(t *testing.T) {
+	srv, csrfCookie := newTestServer()
+
+	// Run query with valid CSRF
+	form := url.Values{"sql": {"SELECT * FROM imported.raw_sales_data"}}
+	req := httptest.NewRequest(http.MethodPost, "/query/run", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	req.AddCookie(csrfCookie)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /query/run, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "studio-table") {
+		t.Fatal("expected results table HTML fragment")
+	}
+
+	// Export CSV via form CSRF field
+	expForm := url.Values{
+		"csrf_token": {csrfCookie.Value},
+		"sql":        {"SELECT * FROM imported.raw_sales_data"},
+		"format":     {"csv"},
+		"filename":   {"sales"},
+	}
+	expReq := httptest.NewRequest(http.MethodPost, "/export", strings.NewReader(expForm.Encode()))
+	expReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	expReq.AddCookie(csrfCookie)
+	expRec := httptest.NewRecorder()
+	srv.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /export, got %d", expRec.Code)
+	}
+	if !strings.Contains(expRec.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected attachment Content-Disposition, got %q", expRec.Header().Get("Content-Disposition"))
+	}
+	if expRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("expected nosniff header on download")
+	}
+}
+
+func TestStageUploadRejectsFakeParquetAndAcceptsCSV(t *testing.T) {
+	srv, csrfCookie := newTestServer()
+
+	upload := func(name string, data []byte) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, _ := mw.CreateFormFile("files", name)
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/datasets/stage", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	bad := upload("evil.parquet", []byte("not-parquet"))
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for fake parquet, got %d", bad.Code)
+	}
+
+	ok := upload("good.csv", []byte("id,name\n1,alpha\n"))
+	if ok.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid csv, got %d: %s", ok.Code, ok.Body.String())
+	}
+}

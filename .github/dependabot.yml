@@ -4,11 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "npm"
+  - package-ecosystem: "gomod"
     directory: "/"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "pip"
-    directory: "/backend"
+  - package-ecosystem: "uv"
+    directory: "/worker"
     schedule:
-      interval: "weekly"
+      interval: "daily"

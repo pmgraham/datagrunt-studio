@@ -1,0 +1,527 @@
+/* Progressive enhancement script for Datagrunt Studio (<150 LOC, zero innerHTML). */
+(function () {
+  "use strict";
+
+  const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+  const colorMeta = document.querySelector('meta[name="color-scheme"]');
+
+  // Attach CSRF token to every HTMX request automatically.
+  document.addEventListener("htmx:configRequest", (evt) => {
+    if (csrfMeta && csrfMeta.content) {
+      evt.detail.headers["X-CSRF-Token"] = csrfMeta.content;
+    }
+  });
+
+  // Two-state dark-mode toggle following modern-web-guidance (dark-mode-toggle).
+  function applyScheme(value) {
+    if (colorMeta) {
+      colorMeta.content = value || "light dark";
+    }
+  }
+
+  function currentSystemDark() {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches;
+  }
+
+  function toggleTheme() {
+    let stored = null;
+    try {
+      stored = localStorage.getItem("color-scheme");
+    } catch (_) {
+      stored = null;
+    }
+    const currentlyDark = stored ? stored === "dark" : currentSystemDark();
+    const target = currentlyDark ? "light" : "dark";
+    const systemScheme = currentSystemDark() ? "dark" : "light";
+
+    try {
+      if (target === systemScheme) {
+        localStorage.removeItem("color-scheme");
+        applyScheme("light dark");
+      } else {
+        localStorage.setItem("color-scheme", target);
+        applyScheme(target);
+      }
+    } catch (_) {
+      applyScheme(target);
+    }
+  }
+
+  window.addEventListener("storage", (evt) => {
+    if (evt.key === "color-scheme") {
+      applyScheme(evt.newValue || "light dark");
+    }
+  });
+
+  // Native <dialog> helper with Safari fallback when closedBy is unsupported.
+  function setupDialogFallback(dialog) {
+    if (!dialog || "closedBy" in HTMLDialogElement.prototype) return;
+    dialog.addEventListener("click", (evt) => {
+      if (evt.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      const inside =
+        rect.top <= evt.clientY &&
+        evt.clientY <= rect.top + rect.height &&
+        rect.left <= evt.clientX &&
+        evt.clientX <= rect.left + rect.width;
+      if (!inside) dialog.close();
+    });
+  }
+
+  const importDialog = document.getElementById("import-dialog");
+  setupDialogFallback(importDialog);
+
+  // Toast notifications built safely with textContent (never innerHTML).
+  function showToast(message, level) {
+    const stack = document.getElementById("toast-stack");
+    if (!stack || !message) return;
+    const item = document.createElement("div");
+    item.setAttribute("role", "status");
+    item.className =
+      "px-3.5 py-2.5 rounded-lg border text-xs font-medium shadow-lg bg-panel " +
+      (level === "error"
+        ? "border-red-500/40 text-danger"
+        : "border-strong text-ink");
+    item.textContent = message;
+    stack.appendChild(item);
+    window.setTimeout(() => item.remove(), 4200);
+  }
+
+  document.addEventListener("studio:toast", (evt) => {
+    const detail = evt.detail || {};
+    showToast(detail.message || "", detail.level || "info");
+  });
+
+  document.addEventListener("studio:close-import", () => {
+    if (importDialog && importDialog.open) importDialog.close();
+  });
+
+  // Global delegated click actions (zero inline onclick handlers under strict CSP).
+  document.addEventListener("click", (evt) => {
+    const btn = evt.target.closest("[data-action]");
+    if (!btn) return;
+    const action = btn.dataset.action;
+
+    if (action === "toggle-theme") {
+      toggleTheme();
+    } else if (action === "open-import" && importDialog) {
+      importDialog.showModal();
+    } else if (action === "close-import" && importDialog) {
+      importDialog.close();
+    } else if (action === "insert-ident") {
+      const editor = document.getElementById("sql-editor");
+      const ident = btn.dataset.ident || "";
+      if (editor && ident) {
+        const start = editor.selectionStart ?? editor.value.length;
+        const end = editor.selectionEnd ?? editor.value.length;
+        const before = editor.value.slice(0, start);
+        const lines = before.split("\n");
+        const curLine = lines[lines.length - 1];
+        const prevLine = lines.length > 1 ? lines[lines.length - 2].trim() : "";
+        let text = ident;
+        if (curLine === "" && /^select(\s+distinct)?$/i.test(prevLine)) {
+          text = "  " + ident;
+        }
+        editor.value = before + text + editor.value.slice(end);
+        editor.focus();
+        editor.selectionStart = editor.selectionEnd = start + text.length;
+      }
+    } else if (action === "copy-target") {
+      const targetId = btn.dataset.target;
+      const el = targetId ? document.getElementById(targetId) : null;
+      const text = el ? (el.value !== undefined ? el.value : el.textContent) : "";
+      if (text && navigator.clipboard) {
+        navigator.clipboard.writeText(text).then(() => showToast("Copied to clipboard", "info"));
+      }
+    } else if (action === "add-clean-step") {
+      const list = document.getElementById("clean-steps-list");
+      const tpl = document.getElementById("clean-step-template");
+      if (list && tpl && tpl.content) {
+        list.appendChild(tpl.content.cloneNode(true));
+      }
+    } else if (action === "remove-clean-step") {
+      const row = btn.closest("[data-clean-step]");
+      if (row) row.remove();
+    }
+  });
+
+  // Cmd/Ctrl+Enter inside SQL textarea runs the query.
+  document.addEventListener("keydown", (evt) => {
+    if ((evt.metaKey || evt.ctrlKey) && evt.key === "Enter") {
+      const editor = document.getElementById("sql-editor");
+      if (editor && document.activeElement === editor) {
+        evt.preventDefault();
+        closeAutocomplete();
+        const form = editor.closest("form");
+        if (form) form.requestSubmit();
+      }
+    }
+  });
+
+  // --- Context-aware SQL autocomplete (tables, aliases, columns, keywords) ---
+  const SQL_KEYWORDS = [
+    "SELECT", "FROM", "WHERE", "GROUP BY", "ORDER BY", "HAVING", "LIMIT",
+    "OFFSET", "DISTINCT", "LEFT JOIN", "INNER JOIN", "RIGHT JOIN", "FULL OUTER JOIN",
+    "ON", "AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "CASE", "WHEN", "THEN",
+    "ELSE", "END", "AS", "WITH", "UNION ALL", "TRY_CAST", "COALESCE", "COUNT(*)",
+  ];
+  const SIMPLE_IDENT = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+  const acState = { items: [], index: 0, tokenStart: 0, tokenEnd: 0 };
+
+  function formatSQLIdent(name) {
+    return SIMPLE_IDENT.test(name) ? name : '"' + name.replace(/"/g, '""') + '"';
+  }
+
+  function readSchemaCatalog() {
+    const el = document.getElementById("sql-schema-data");
+    if (!el || !el.textContent) return { tables: [] };
+    try {
+      const parsed = JSON.parse(el.textContent);
+      return Array.isArray(parsed.tables) ? parsed : { tables: [] };
+    } catch (_) {
+      return { tables: [] };
+    }
+  }
+
+  function extractReferencedTables(sql, tables) {
+    const byKey = new Map();
+    for (const t of tables) {
+      byKey.set(t.short_table.toLowerCase(), t);
+      byKey.set(t.table_name.toLowerCase(), t);
+    }
+    const referenced = new Set();
+    const aliases = new Map();
+    const re = /\b(?:from|join)\s+([a-zA-Z_][\w.]*)(?:\s+(?:as\s+)?([a-zA-Z_]\w*))?/gi;
+    let m;
+    while ((m = re.exec(sql)) !== null) {
+      const refName = m[1].toLowerCase();
+      const tbl = byKey.get(refName);
+      if (tbl) {
+        referenced.add(tbl);
+        aliases.set(tbl.table_name.toLowerCase(), tbl);
+        aliases.set(tbl.short_table.toLowerCase(), tbl);
+        if (m[2]) {
+          const alias = m[2].toLowerCase();
+          if (!/^(where|on|left|right|inner|outer|full|cross|join|group|order|limit|having|union|set)$/i.test(alias)) {
+            aliases.set(alias, tbl);
+          }
+        }
+      }
+    }
+    return { referenced, aliases };
+  }
+
+  function computeCompletions(sql, caret, forceOpen) {
+    const before = sql.slice(0, caret);
+    const tokenMatch = before.match(/[a-zA-Z0-9_.]*$/);
+    const token = tokenMatch ? tokenMatch[0] : "";
+    const tokenStart = caret - token.length;
+    if (!forceOpen && token.length === 0) return null;
+
+    const catalog = readSchemaCatalog();
+    const tables = catalog.tables || [];
+    const { referenced, aliases } = extractReferencedTables(sql, tables);
+    const out = [];
+    const seen = new Set();
+
+    function push(kind, label, insertText, detail, score) {
+      const key = kind + ":" + insertText.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ kind, label, insertText, detail, score });
+    }
+
+    const dotIdx = token.lastIndexOf(".");
+    if (dotIdx >= 0) {
+      const prefix = token.slice(0, dotIdx);
+      const partial = token.slice(dotIdx + 1).toLowerCase();
+      const prefixLower = prefix.toLowerCase();
+
+      // Match schema.table
+      for (const t of tables) {
+        if ((t.schema || "").toLowerCase() === prefixLower) {
+          if (!partial || t.table_name.toLowerCase().includes(partial)) {
+            const starts = t.table_name.toLowerCase().startsWith(partial) ? 10 : 0;
+            push("tbl", t.short_table, t.short_table, t.columns.length + " cols", 100 + starts);
+          }
+        }
+      }
+
+      // Match alias.column or table.column
+      const targetTable = aliases.get(prefixLower) ||
+        tables.find((t) => t.table_name.toLowerCase() === prefixLower || t.short_table.toLowerCase() === prefixLower);
+      if (targetTable) {
+        for (const c of targetTable.columns) {
+          if (!partial || c.name.toLowerCase().includes(partial)) {
+            const starts = c.name.toLowerCase().startsWith(partial) ? 10 : 0;
+            const insert = prefix + "." + formatSQLIdent(c.name);
+            push("col", c.name, insert, c.type + " · " + targetTable.table_name, 110 + starts);
+          }
+        }
+      }
+    } else {
+      const partial = token.toLowerCase();
+      const beforeToken = before.slice(0, tokenStart).trimEnd();
+      const expectsTable = /\b(?:from|join|into|table)$/i.test(beforeToken);
+
+      for (const t of tables) {
+        const matchShort = !partial || t.short_table.toLowerCase().includes(partial);
+        const matchBare = !partial || t.table_name.toLowerCase().includes(partial);
+        if (matchShort || matchBare) {
+          const starts = t.table_name.toLowerCase().startsWith(partial) || t.short_table.toLowerCase().startsWith(partial) ? 15 : 0;
+          const base = expectsTable ? 120 : 65;
+          push("tbl", t.short_table, t.short_table, t.columns.length + " cols", base + starts);
+        }
+      }
+
+      if (!expectsTable) {
+        for (const t of tables) {
+          const isRef = referenced.has(t);
+          for (const c of t.columns) {
+            if (!partial || c.name.toLowerCase().includes(partial)) {
+              const starts = c.name.toLowerCase().startsWith(partial) ? 15 : 0;
+              const base = isRef ? 100 : 70;
+              push("col", c.name, formatSQLIdent(c.name), c.type + " · " + t.table_name, base + starts);
+            }
+          }
+        }
+        if (partial.length >= 1) {
+          for (const kw of SQL_KEYWORDS) {
+            if (kw.toLowerCase().startsWith(partial)) {
+              push("kw", kw, kw, "keyword", 40);
+            }
+          }
+        }
+      }
+    }
+
+    if (out.length === 0) return null;
+    out.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+    return { items: out.slice(0, 8), tokenStart, tokenEnd: caret };
+  }
+
+  function closeAutocomplete() {
+    const menu = document.getElementById("sql-autocomplete");
+    if (menu) {
+      menu.hidden = true;
+      menu.replaceChildren();
+    }
+    acState.items = [];
+    acState.index = 0;
+  }
+
+  function renderAutocomplete() {
+    const menu = document.getElementById("sql-autocomplete");
+    if (!menu) return;
+    if (acState.items.length === 0) {
+      closeAutocomplete();
+      return;
+    }
+    menu.replaceChildren();
+    acState.items.forEach((item, idx) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", idx === acState.index ? "true" : "false");
+      row.className = "sql-ac-item";
+      row.dataset.acIndex = String(idx);
+
+      const left = document.createElement("span");
+      left.className = "sql-ac-left";
+
+      const badge = document.createElement("span");
+      badge.className = "sql-ac-badge sql-ac-badge-" + item.kind;
+      badge.textContent = item.kind.toUpperCase();
+
+      const label = document.createElement("span");
+      label.className = "sql-ac-label";
+      label.textContent = item.label;
+
+      const detail = document.createElement("span");
+      detail.className = "sql-ac-detail";
+      detail.textContent = item.detail;
+
+      left.appendChild(badge);
+      left.appendChild(label);
+      row.appendChild(left);
+      row.appendChild(detail);
+      menu.appendChild(row);
+    });
+    menu.hidden = false;
+  }
+
+  function acceptAutocomplete(editor, idx) {
+    const item = acState.items[idx];
+    if (!editor || !item) return;
+    const before = editor.value.slice(0, acState.tokenStart);
+    const after = editor.value.slice(acState.tokenEnd);
+    editor.value = before + item.insertText + after;
+    const nextPos = acState.tokenStart + item.insertText.length;
+    editor.focus();
+    editor.selectionStart = editor.selectionEnd = nextPos;
+    closeAutocomplete();
+  }
+
+  function refreshAutocomplete(editor, forceOpen) {
+    if (!editor || editor.tagName !== "TEXTAREA") return;
+    const caret = editor.selectionStart ?? editor.value.length;
+    const result = computeCompletions(editor.value, caret, forceOpen);
+    if (!result) {
+      closeAutocomplete();
+      return;
+    }
+    acState.items = result.items;
+    acState.index = 0;
+    acState.tokenStart = result.tokenStart;
+    acState.tokenEnd = result.tokenEnd;
+    renderAutocomplete();
+  }
+
+  document.addEventListener("input", (evt) => {
+    if (evt.target && evt.target.id === "sql-editor") {
+      refreshAutocomplete(evt.target, false);
+    }
+  });
+
+  function handleEditorTab(editor, shiftKey) {
+    const val = editor.value;
+    const start = editor.selectionStart ?? 0;
+    const end = editor.selectionEnd ?? 0;
+    const indent = "  ";
+
+    if (start === end && !shiftKey) {
+      editor.value = val.slice(0, start) + indent + val.slice(end);
+      editor.selectionStart = editor.selectionEnd = start + indent.length;
+      return;
+    }
+
+    const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+    const lineEndIdx = val.indexOf("\n", end);
+    const blockEnd = lineEndIdx === -1 ? val.length : lineEndIdx;
+    const lines = val.slice(lineStart, blockEnd).split("\n");
+    let firstDelta = 0;
+    let totalDelta = 0;
+
+    const updated = lines.map((line, i) => {
+      if (shiftKey) {
+        let removed = 0;
+        if (line.startsWith(indent)) {
+          removed = indent.length;
+        } else if (line.startsWith("\t") || line.startsWith(" ")) {
+          removed = 1;
+        }
+        if (i === 0) firstDelta = -removed;
+        totalDelta -= removed;
+        return line.slice(removed);
+      }
+      if (i === 0) firstDelta = indent.length;
+      totalDelta += indent.length;
+      return indent + line;
+    });
+
+    editor.value = val.slice(0, lineStart) + updated.join("\n") + val.slice(blockEnd);
+    const nextStart = Math.max(lineStart, start + firstDelta);
+    const nextEnd = Math.max(nextStart, end + totalDelta);
+    editor.selectionStart = nextStart;
+    editor.selectionEnd = nextEnd;
+  }
+
+  function handleEditorEnter(editor) {
+    const val = editor.value;
+    const start = editor.selectionStart ?? 0;
+    const end = editor.selectionEnd ?? 0;
+    const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+    const lineBeforeCaret = val.slice(lineStart, start);
+    const leadingMatch = lineBeforeCaret.match(/^[ \t]*/);
+    const currentIndent = leadingMatch ? leadingMatch[0] : "";
+    const trimmed = lineBeforeCaret.trim();
+
+    // Automatically indent column names after SELECT / SELECT DISTINCT.
+    let nextIndent = currentIndent;
+    if (/^select(\s+distinct)?$/i.test(trimmed)) {
+      nextIndent = currentIndent + "  ";
+    }
+
+    const insertion = "\n" + nextIndent;
+    editor.value = val.slice(0, start) + insertion + val.slice(end);
+    editor.selectionStart = editor.selectionEnd = start + insertion.length;
+  }
+
+  document.addEventListener("keydown", (evt) => {
+    const editor = evt.target && evt.target.id === "sql-editor" ? evt.target : null;
+    if (!editor) return;
+
+    if (evt.ctrlKey && evt.code === "Space") {
+      evt.preventDefault();
+      refreshAutocomplete(editor, true);
+      return;
+    }
+
+    if (acState.items.length > 0) {
+      if (evt.key === "ArrowDown") {
+        evt.preventDefault();
+        acState.index = (acState.index + 1) % acState.items.length;
+        renderAutocomplete();
+      } else if (evt.key === "ArrowUp") {
+        evt.preventDefault();
+        acState.index = (acState.index - 1 + acState.items.length) % acState.items.length;
+        renderAutocomplete();
+      } else if (evt.key === "Tab" || (evt.key === "Enter" && !evt.metaKey && !evt.ctrlKey)) {
+        evt.preventDefault();
+        acceptAutocomplete(editor, acState.index);
+      } else if (evt.key === "Escape") {
+        evt.preventDefault();
+        closeAutocomplete();
+      }
+      return;
+    }
+
+    // No autocomplete open: support Tab/Shift+Tab indentation and Enter auto-indent after SELECT.
+    if (evt.key === "Tab") {
+      evt.preventDefault();
+      handleEditorTab(editor, evt.shiftKey);
+    } else if (evt.key === "Enter" && !evt.metaKey && !evt.ctrlKey) {
+      evt.preventDefault();
+      handleEditorEnter(editor);
+    }
+  });
+
+  document.addEventListener("mousedown", (evt) => {
+    const opt = evt.target.closest("[data-ac-index]");
+    if (opt) {
+      evt.preventDefault();
+      const editor = document.getElementById("sql-editor");
+      acceptAutocomplete(editor, Number(opt.dataset.acIndex));
+      return;
+    }
+    if (!evt.target.closest("#sql-autocomplete") && evt.target.id !== "sql-editor") {
+      closeAutocomplete();
+    }
+  });
+
+  // Drag-and-drop highlight on import dropzone.
+  document.addEventListener("dragover", (evt) => {
+    const zone = evt.target.closest("[data-dropzone]");
+    if (!zone) return;
+    evt.preventDefault();
+    zone.classList.add("drop-active");
+  });
+
+  document.addEventListener("dragleave", (evt) => {
+    const zone = evt.target.closest("[data-dropzone]");
+    if (!zone) return;
+    zone.classList.remove("drop-active");
+  });
+
+  document.addEventListener("drop", (evt) => {
+    const zone = evt.target.closest("[data-dropzone]");
+    if (!zone) return;
+    evt.preventDefault();
+    zone.classList.remove("drop-active");
+    const input = zone.querySelector('input[type="file"]');
+    if (input && evt.dataTransfer && evt.dataTransfer.files.length > 0) {
+      input.files = evt.dataTransfer.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  });
+})();

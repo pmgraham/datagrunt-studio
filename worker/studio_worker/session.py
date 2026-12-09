@@ -1,0 +1,57 @@
+"""Session lifecycle and sample-dataset seeding."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from studio_worker import datagrunt_service as svc
+from studio_worker.config import Settings, load_settings
+from studio_worker.query_engine import QueryEngine
+from studio_worker.session_registry import SessionRegistry
+
+
+class StudioSession:
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or load_settings()
+        self._engine = QueryEngine(self.settings.data_dir / "session.duckdb")
+        self._registry = SessionRegistry(self._engine)
+        self.parquet_dir = self.settings.data_dir / "parquet"
+        self.upload_dir = self.settings.data_dir / "uploads"
+        self.export_dir = self.settings.data_dir / "exports"
+        self._seeded = False
+
+    def ensure_seeded(self) -> None:
+        if not self._seeded:
+            self._seeded = True
+            try:
+                self.seed()
+            except Exception:
+                self._seeded = False
+                raise
+
+    @property
+    def engine(self) -> QueryEngine:
+        self.ensure_seeded()
+        return self._engine
+
+    @property
+    def registry(self) -> SessionRegistry:
+        self.ensure_seeded()
+        return self._registry
+
+    def seed(self) -> None:
+        self._seeded = True
+        self._registry.reset()
+        seed_dir: Path = self.settings.seed_dir
+        for csv_name in ("raw_sales_data.csv", "region_master.csv"):
+            src = seed_dir / csv_name
+            if src.exists():
+                result = svc.parse_csv(src, self.parquet_dir)
+                self._registry.add_from_parquet(csv_name, "csv", result.parquet_path)
+        xlsx = seed_dir / "q4_forecast.xlsx"
+        if xlsx.exists():
+            for result in svc.parse_excel(xlsx, self.parquet_dir):
+                self._registry.add_from_parquet("q4_forecast.xlsx", "excel", result.parquet_path, result.sheet)
+
+    def close(self) -> None:
+        self._engine.close()
