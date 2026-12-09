@@ -12,6 +12,24 @@
     }
   });
 
+  // Allow HTMX to swap server-rendered inline error banners on 400/422/404 HTML responses.
+  document.addEventListener("htmx:beforeSwap", (evt) => {
+    const status = evt.detail && evt.detail.xhr ? evt.detail.xhr.status : 0;
+    const ct = evt.detail && evt.detail.xhr ? evt.detail.xhr.getResponseHeader("Content-Type") || "" : "";
+    if ((status === 400 || status === 404 || status === 422) && ct.includes("text/html")) {
+      evt.detail.shouldSwap = true;
+      evt.detail.isError = false;
+    }
+  });
+
+  // Scroll rationalization results cleanly to the top of the pane once swapped.
+  document.addEventListener("htmx:afterSwap", (evt) => {
+    const target = evt.detail && evt.detail.target;
+    if (target && target.id === "pdf-rationalize-results") {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  });
+
   // Two-state dark-mode toggle following modern-web-guidance (dark-mode-toggle).
   function applyScheme(value) {
     if (colorMeta) {
@@ -70,6 +88,8 @@
 
   const importDialog = document.getElementById("import-dialog");
   setupDialogFallback(importDialog);
+  const keysDialog = document.getElementById("keys-dialog");
+  setupDialogFallback(keysDialog);
   const lightboxDialog = document.getElementById("pdf-image-lightbox");
   setupDialogFallback(lightboxDialog);
 
@@ -110,6 +130,10 @@
       importDialog.showModal();
     } else if (action === "close-import" && importDialog) {
       importDialog.close();
+    } else if (action === "open-keys" && keysDialog) {
+      keysDialog.showModal();
+    } else if (action === "close-keys" && keysDialog) {
+      keysDialog.close();
     } else if (action === "insert-ident") {
       const editor = document.getElementById("sql-editor");
       const ident = btn.dataset.ident || "";

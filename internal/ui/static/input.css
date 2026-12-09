@@ -440,3 +440,14 @@ dialog.studio-dialog::backdrop {
   background-color: var(--surface-hover);
 }
 
+/* HTMX loading indicators (required because includeIndicatorStyles is false under strict CSP) */
+.htmx-indicator {
+  display: none;
+}
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+

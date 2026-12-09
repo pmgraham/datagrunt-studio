@@ -53,10 +53,10 @@ _FIELD_TYPE_MAP: dict[str, Any] = {
 }
 
 _DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-2.5-flash",
-    "anthropic": "claude-sonnet-4-20250514",
-    "openai": "gpt-4.1-mini",
-    "ollama": "llama3.2",
+    "gemini": "gemini-4-hydrogen",
+    "anthropic": "claude-sonnet-5-5",
+    "openai": "gpt-6.2-sol",
+    "ollama": "gemma4",
 }
 
 
@@ -75,6 +75,7 @@ class ProviderSpec:
     model: str = ""
     api_key: str | None = None
     base_url: str | None = None
+    thinking_level: str | None = "LOW"
 
 
 @dataclass
@@ -550,7 +551,9 @@ def build_provider(spec: ProviderSpec) -> ModelProvider:
         resolved_key = key or os.environ.get("GEMINI_API_KEY", "").strip() or None
         if not resolved_key:
             raise ValueError("Gemini requires an API key (enter one in the form or set GEMINI_API_KEY).")
-        return GeminiProvider(model, api_key=resolved_key)
+        tl = (spec.thinking_level or "").strip().upper()
+        thinking = tl if tl in {"LOW", "MEDIUM", "HIGH"} else None
+        return GeminiProvider(model, api_key=resolved_key, thinking_level=thinking)
 
     if spec.provider == "anthropic":
         resolved_key = key or os.environ.get("ANTHROPIC_API_KEY", "").strip() or None
@@ -571,53 +574,65 @@ def build_provider(spec: ProviderSpec) -> ModelProvider:
     raise ValueError(f"Unsupported provider {spec.provider!r}.")
 
 
+def _stringify_reason(reason: Any) -> str:
+    if isinstance(reason, str):
+        return reason
+    code = getattr(reason, "code", None) or getattr(reason, "reason", None)
+    detail = getattr(reason, "detail", None) or getattr(reason, "message", None)
+    if code and detail:
+        return f"{code}: {detail}"
+    if code:
+        return str(code)
+    return str(reason)
+
+
 def _serialize_rationalized_result(result: RationalizedResult[Any]) -> dict[str, Any]:
     items_out: list[dict[str, Any]] = []
     for item in result.items:
         rec_dict = item.record.model_dump(mode="json") if item.record is not None else None
         sources_out = [
             {
-                "page_number": src.page_number,
-                "element_id": src.element_id,
-                "scope_path": list(src.scope_path),
+                "page_number": int(src.page_number),
+                "element_id": str(src.element_id),
+                "scope_path": [str(p) for p in src.scope_path],
             }
             for src in item.sources
         ]
         items_out.append(
             {
-                "status": item.status,
+                "status": str(item.status),
                 "key": list(item.key) if item.key is not None else None,
                 "record": rec_dict,
-                "disputed_fields": list(item.disputed_fields),
-                "grounding_quotes": list(item.grounding_quotes[:6]),
-                "grounding_reasons": list(item.grounding_reasons),
+                "disputed_fields": [str(x) for x in item.disputed_fields],
+                "grounding_quotes": [str(q) for q in item.grounding_quotes[:6]],
+                "grounding_reasons": [_stringify_reason(r) for r in item.grounding_reasons],
                 "sources": sources_out,
-                "families": list(item.families),
+                "families": [str(f) for f in item.families],
             }
         )
 
     quarantined_out = [
         {
-            "model_id": q.model_id,
-            "unit_id": q.unit_id,
-            "reason": q.reason,
-            "error_message": q.error_message[:240],
+            "model_id": str(q.model_id),
+            "unit_id": str(q.unit_id),
+            "reason": _stringify_reason(q.reason),
+            "error_message": str(q.error_message)[:240],
         }
         for q in result.quarantined
     ]
     failed_out = [
         {
-            "unit_id": f.unit_id,
-            "model_id": f.model_id,
+            "unit_id": str(f.unit_id),
+            "model_id": str(f.model_id),
             "error": str(f.error)[:240],
         }
         for f in result.failed_units
     ]
     skipped_out = [
         {
-            "unit_id": s.unit_id,
-            "reason": s.reason,
-            "page_numbers": list(s.page_numbers),
+            "unit_id": str(s.unit_id),
+            "reason": _stringify_reason(s.reason),
+            "page_numbers": [int(p) for p in s.page_numbers],
         }
         for s in result.skipped_units
     ]

@@ -7,7 +7,7 @@ DATA_DIR := $(CURDIR)/.container-data
 RUNTIME := $(shell if command -v container >/dev/null 2>&1; then echo apple; \
   elif command -v docker >/dev/null 2>&1; then echo docker; fi)
 
-.PHONY: dev build templ css worker-sync upgrade-datagrunt test lint smoke container-build up down logs status check-cli
+.PHONY: dev setup build templ css worker-sync upgrade-datagrunt test lint smoke container-build up down logs status check-cli
 
 worker-sync:
 	cd worker && uv sync --python 3.12 --extra dev
@@ -18,6 +18,9 @@ upgrade-datagrunt:
 dev:
 	@test -x worker/.venv/bin/python || (cd worker && uv sync --python 3.12)
 	go run ./cmd/studio
+
+setup:
+	go run ./cmd/studio setup
 
 templ:
 	templ generate

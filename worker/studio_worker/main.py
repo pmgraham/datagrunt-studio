@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 import datagrunt
 import duckdb
+from datagrunt.rationalization import RationalizationError
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -138,6 +139,7 @@ class RationalizeRequest(BaseModel):
     secondary_base_url: str | None = None
     multimodal: bool = True
     include_disputed: bool = False
+    thinking_level: Literal["LOW", "MEDIUM", "HIGH", ""] = "LOW"
     table_name: str = ""
     timeout_s: float = Field(default=90.0, ge=10.0, le=300.0)
 
@@ -751,6 +753,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         model=req.model,
                         api_key=req.api_key,
                         base_url=req.base_url,
+                        thinking_level=req.thinking_level or None,
                     )
                 )
             ]
@@ -762,6 +765,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             model=req.secondary_model,
                             api_key=req.secondary_api_key,
                             base_url=req.secondary_base_url,
+                            thinking_level=req.thinking_level or None,
                         )
                     )
                 )
@@ -782,6 +786,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RationalizationError as exc:
+            # datagrunt guarantees credentials never enter RationalizationError messages.
+            safe_msg = re.sub(r"(?<!:/)/(?:home|usr|tmp|var|etc|Users|private|opt|root)/[^\s'\"]+", "<path>", str(exc))
+            raise HTTPException(status_code=400, detail=safe_msg[:360]) from exc
         except Exception as exc:
             raise http_error(400, "Rationalization failed", exc) from exc
 
