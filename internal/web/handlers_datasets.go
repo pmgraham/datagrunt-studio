@@ -96,7 +96,13 @@ func (s *Server) handlePreviewStaged(w http.ResponseWriter, r *http.Request) {
 	if skipRows < 0 {
 		skipRows = 0
 	}
-	hasHeader := r.FormValue("has_header_"+idx) == "true"
+	hasHeader := true
+	if _, hasSkip := r.Form["skip_rows_"+idx]; hasSkip {
+		hasHeader = r.FormValue("has_header_"+idx) == "true"
+	} else if _, explicit := r.Form["has_header_"+idx]; explicit {
+		hasHeader = r.FormValue("has_header_"+idx) == "true"
+	}
+	normalize := r.FormValue("normalize_"+idx) == "true"
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.QueryTimeout)
 	defer cancel()
@@ -109,7 +115,8 @@ func (s *Server) handlePreviewStaged(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusBadRequest, ui.StagedPreviewTable([]string{"Error"}, [][]string{{safeErrorMessage(err, "Preview failed")}}))
 		return
 	}
-	s.render(w, r, http.StatusOK, ui.StagedPreviewTable(prev.Columns, prev.Rows))
+	cols := ui.SelectPreviewColumns(prev.Columns, prev.ColumnsNormalized, normalize)
+	s.render(w, r, http.StatusOK, ui.StagedPreviewTable(cols, prev.Rows))
 }
 
 func (s *Server) handleConfirmImport(w http.ResponseWriter, r *http.Request) {

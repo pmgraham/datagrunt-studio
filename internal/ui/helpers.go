@@ -82,3 +82,12 @@ func pageVals(sql string, offset, limit int, search, sortCol, sortDir string) st
 	}
 	return MarshalJSON(payload)
 }
+
+// SelectPreviewColumns returns normalized column names when normalize is enabled
+// and normalized names are available; otherwise it returns the original names.
+func SelectPreviewColumns(columns, normalized []string, normalize bool) []string {
+	if normalize && len(normalized) > 0 {
+		return normalized
+	}
+	return columns
+}
