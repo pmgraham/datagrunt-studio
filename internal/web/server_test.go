@@ -3,6 +3,8 @@ package web_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"html"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -261,6 +264,19 @@ func newTestServer() (*web.Server, *http.Cookie) {
 	return srv, rec.Result().Cookies()[0]
 }
 
+func extractHiddenJSONData(t *testing.T, docHTML, id string) []byte {
+	t.Helper()
+	if strings.Contains(docHTML, `<script id="`+id+`"`) || strings.Contains(docHTML, `id="`+id+`" type="application/json"`) {
+		t.Fatalf("data block #%s must not be rendered as a <script> tag (HTMX allowScriptTags:false strips all <script> tags)", id)
+	}
+	re := regexp.MustCompile(`<div\s+id="` + regexp.QuoteMeta(id) + `"\s+hidden\s+aria-hidden="true">([^<]*)</div>`)
+	m := re.FindStringSubmatch(docHTML)
+	if len(m) != 2 {
+		t.Fatalf("expected hidden non-script container #%s in HTML", id)
+	}
+	return []byte(html.UnescapeString(m[1]))
+}
+
 func TestHomeRendersEscapedHTMLAndStrictHeaders(t *testing.T) {
 	srv, _ := newTestServer()
 	rec := httptest.NewRecorder()
@@ -280,8 +296,24 @@ func TestHomeRendersEscapedHTMLAndStrictHeaders(t *testing.T) {
 	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 		t.Fatal("expected escaped cell content in rendered table")
 	}
-	if !strings.Contains(body, `id="sql-schema-data"`) || !strings.Contains(body, `"imported.raw_sales_data"`) {
-		t.Fatal("expected SQL autocomplete schema catalog JSON in page")
+	rawCatalog := extractHiddenJSONData(t, body, "sql-schema-data")
+	var catalog struct {
+		Tables []struct {
+			ShortTable string `json:"short_table"`
+		} `json:"tables"`
+	}
+	if err := json.Unmarshal(rawCatalog, &catalog); err != nil {
+		t.Fatalf("failed to parse #sql-schema-data JSON: %v (raw=%q)", err, string(rawCatalog))
+	}
+	foundTable := false
+	for _, tbl := range catalog.Tables {
+		if tbl.ShortTable == "imported.raw_sales_data" {
+			foundTable = true
+			break
+		}
+	}
+	if !foundTable {
+		t.Fatalf("expected imported.raw_sales_data in #sql-schema-data JSON, got %+v", catalog.Tables)
 	}
 	if !strings.Contains(body, "SELECT *\nFROM imported.raw_sales_data") {
 		t.Fatal("expected stacked SELECT *\\nFROM imported.raw_sales_data default query")
@@ -912,5 +944,42 @@ func TestHardeningHeadersHTMXConfigAutocompleteAndContentDisposition(t *testing.
 	pdfCD := pdfExpRec.Header().Get("Content-Disposition")
 	if strings.ContainsAny(pdfCD, "\r\n") || !strings.Contains(pdfCD, "invevil.md") {
 		t.Fatalf("unexpected Content-Disposition on /pdf/{id}/export: %q", pdfCD)
+	}
+}
+
+func TestPDFRationalizeTabRendersPresetsWithoutScriptTags(t *testing.T) {
+	srv, _ := newTestServer()
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testOrigin+"/pdf/11111111111111111111111111111111/select?tab=rationalize", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from rationalize tab, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	// HTMX allowScriptTags:false strips every <script> tag from swapped fragments.
+	if strings.Contains(strings.ToLower(body), "<script") {
+		t.Fatalf("expected zero <script> tags in HTMX rationalize fragment")
+	}
+	rawPresets := extractHiddenJSONData(t, body, "pdf-presets-data")
+	var presets []struct {
+		ID         string `json:"id"`
+		Label      string `json:"label"`
+		SchemaName string `json:"schema_name"`
+		Fields     []any  `json:"fields"`
+	}
+	if err := json.Unmarshal(rawPresets, &presets); err != nil {
+		t.Fatalf("failed to parse #pdf-presets-data JSON: %v (raw=%q)", err, string(rawPresets))
+	}
+	ids := make(map[string]bool, len(presets))
+	for _, p := range presets {
+		ids[p.ID] = true
+		if len(p.Fields) == 0 {
+			t.Fatalf("expected non-empty fields for preset %q", p.ID)
+		}
+	}
+	for _, required := range []string{"custom", "invoice"} {
+		if !ids[required] {
+			t.Fatalf("expected preset %q in #pdf-presets-data, got ids=%v", required, ids)
+		}
 	}
 }
