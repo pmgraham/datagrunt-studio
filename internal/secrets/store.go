@@ -11,12 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pmgraham/datagrunt-studio/internal/config"
@@ -90,23 +92,26 @@ type cachedModels struct {
 	expires time.Time
 }
 
-// Store manages provider credentials in a private 0600 providers.env file outside Git.
+// Store manages provider credentials in a private 0600 providers.json file outside Git.
 type Store struct {
 	mu            sync.RWMutex
-	dataDir       string
+	secretsDir    string
 	filePath      string
 	httpClient    *http.Client
 	testEndpoints map[string]string // Optional override for unit tests only.
 	modelCache    map[string]cachedModels
 }
 
-// NewStore creates a credential store rooted inside dataDir (0700).
-func NewStore(dataDir string) *Store {
+// NewStore creates a credential store rooted inside secretsDir (0700).
+func NewStore(secretsDir string) *Store {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = safeDialContext
 	return &Store{
-		dataDir:  dataDir,
-		filePath: filepath.Join(dataDir, "providers.env"),
+		secretsDir: secretsDir,
+		filePath:   filepath.Join(secretsDir, "providers.json"),
 		httpClient: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout:   8 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -115,9 +120,14 @@ func NewStore(dataDir string) *Store {
 	}
 }
 
-// FilePath returns the absolute path to the private 0600 providers.env file.
+// FilePath returns the absolute path to the private 0600 providers.json file.
 func (s *Store) FilePath() string {
 	return s.filePath
+}
+
+// DisplayPath returns a home-collapsed path safe for UI display.
+func (s *Store) DisplayPath() string {
+	return config.CollapseHome(s.filePath)
 }
 
 // LookupSpec returns metadata for a supported provider id.
@@ -126,16 +136,17 @@ func LookupSpec(provider string) (ProviderSpec, bool) {
 	return spec, ok
 }
 
-// MaskSecret returns a safe write-only hint (last 4 characters only when length >= 12).
+// MaskSecret returns a safe write-only hint (last 4 runes only when length >= 12 runes).
 func MaskSecret(val string) string {
 	v := strings.TrimSpace(val)
 	if v == "" {
 		return ""
 	}
-	if len(v) < 12 {
+	runes := []rune(v)
+	if len(runes) < 12 {
 		return "saved"
 	}
-	return "••••" + v[len(v)-4:]
+	return "••••" + string(runes[len(runes)-4:])
 }
 
 // ValidateValue enforces strict control-character, length, and Ollama SSRF rules.
@@ -162,27 +173,65 @@ func ValidateValue(provider, raw string) (string, error) {
 	return val, nil
 }
 
+var (
+	cgnatPrefix        = netip.MustParsePrefix("100.64.0.0/10")
+	ipv4ThisNetPrefix  = netip.MustParsePrefix("0.0.0.0/8")
+	ipv4ReservedPrefix = netip.MustParsePrefix("240.0.0.0/4")
+)
+
 // NormalizeOllamaURL validates and normalizes an Ollama endpoint URL.
-// Plain HTTP is allowed strictly for loopback hosts; remote hosts must use HTTPS.
+// Plain HTTP is allowed strictly for loopback literals ("127.0.0.1", "localhost", "::1");
+// remote hosts must use HTTPS and may not target private, link-local, loopback, or reserved IPs.
 func NormalizeOllamaURL(raw string) (string, error) {
 	val := strings.TrimSpace(raw)
 	if val == "" {
 		return DefaultOllamaURL, nil
 	}
-	if !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
+	if strings.ContainsAny(val, " \t\r\n") {
+		return "", errors.New("invalid Ollama base URL")
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x20 || val[i] == 0x7f {
+			return "", errors.New("invalid Ollama base URL")
+		}
+	}
+	if !strings.Contains(val, "://") {
 		val = "http://" + val
 	}
 	parsed, err := url.Parse(val)
 	if err != nil || parsed.Host == "" {
 		return "", errors.New("invalid Ollama base URL")
 	}
+	if parsed.User != nil {
+		return "", errors.New("Ollama URL must not include userinfo")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(val, "?") {
+		return "", errors.New("Ollama URL must not include a query string")
+	}
+	if parsed.Fragment != "" || strings.Contains(val, "#") {
+		return "", errors.New("Ollama URL must not include a fragment")
+	}
+	if strings.Contains(parsed.Path, ";") {
+		return "", errors.New("Ollama URL must not include path parameters")
+	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return "", errors.New("Ollama URL must use http or https")
 	}
 	host := strings.ToLower(parsed.Hostname())
-	if scheme == "http" && !isLoopback(host) {
-		return "", errors.New("plain HTTP Ollama URL must target localhost or 127.0.0.1; use HTTPS for remote hosts")
+	if host == "" {
+		return "", errors.New("invalid Ollama base URL")
+	}
+	if scheme == "http" && !isStrictLoopbackLiteral(host) {
+		return "", errors.New("plain HTTP Ollama URL must target localhost, 127.0.0.1, or ::1; use HTTPS for remote hosts")
+	}
+	if scheme == "https" {
+		if strings.Contains(host, "%") {
+			return "", errors.New("Ollama HTTPS URL must not target a scoped IPv6 address")
+		}
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil && isBlockedRemoteAddr(addr) {
+			return "", errors.New("remote HTTPS Ollama URL must not target private, link-local, loopback, or reserved IP addresses")
+		}
 	}
 	clean := strings.TrimRight(val, "/")
 	if !strings.HasSuffix(clean, "/v1") {
@@ -191,37 +240,111 @@ func NormalizeOllamaURL(raw string) (string, error) {
 	return clean, nil
 }
 
-func isLoopback(host string) bool {
-	if host == "localhost" {
+func isStrictLoopbackLiteral(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "127.0.0.1", "localhost", "::1":
 		return true
+	default:
+		return false
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
-func (s *Store) readFileLocked() (map[string]string, error) {
-	values := make(map[string]string)
-	info, err := os.Lstat(s.filePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return values, nil
+func isBlockedRemoteAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return true
 	}
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
+		return true
+	}
+	if cgnatPrefix.Contains(addr) || ipv4ThisNetPrefix.Contains(addr) || ipv4ReservedPrefix.Contains(addr) {
+		return true
+	}
+	return false
+}
+
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return safeDialWithDeps(ctx, network, addr, net.DefaultResolver.LookupIPAddr, dialer.DialContext)
+}
+
+func safeDialWithDeps(
+	ctx context.Context,
+	network, addr string,
+	lookup func(context.Context, string) ([]net.IPAddr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, fmt.Errorf("stat providers.env: %w", err)
+		return nil, errors.New("invalid target address")
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("refusing to read symlinked providers.env")
+	if isStrictLoopbackLiteral(host) {
+		return dial(ctx, network, addr)
+	}
+	if parsed, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isBlockedRemoteAddr(parsed) {
+			return nil, errors.New("refusing connection to non-public IP address")
+		}
+		return dial(ctx, network, net.JoinHostPort(parsed.String(), port))
+	}
+	ips, err := lookup(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, errors.New("failed to resolve remote host")
+	}
+	for _, ip := range ips {
+		parsed, ok := netip.AddrFromSlice(ip.IP)
+		if !ok || isBlockedRemoteAddr(parsed) {
+			return nil, errors.New("refusing connection to non-public IP address")
+		}
+	}
+	var lastErr error
+	for _, ip := range ips {
+		conn, dialErr := dial(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+func openPrivateFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, errors.New("refusing to read symlinked credentials file")
+		}
+		return nil, errors.New("failed to open credentials file")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, errors.New("failed to inspect credentials file")
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("providers.env is not a regular file")
+		_ = f.Close()
+		return nil, errors.New("credentials file is not a regular file")
 	}
-
-	f, err := os.Open(s.filePath)
-	if err != nil {
-		return nil, err
+	if info.Mode().Perm()&0o077 != 0 {
+		_ = f.Close()
+		return nil, errors.New("credentials file has unsafe permissions (must be 0600)")
 	}
-	defer f.Close()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+		_ = f.Close()
+		return nil, errors.New("credentials file is not owned by the current user")
+	}
+	return f, nil
+}
 
-	scanner := bufio.NewScanner(io.LimitReader(f, 64*1024))
+func parseLegacyEnv(r io.Reader) (map[string]string, error) {
+	values := make(map[string]string)
+	scanner := bufio.NewScanner(io.LimitReader(r, 64*1024))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -244,68 +367,150 @@ func (s *Store) readFileLocked() (map[string]string, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, errors.New("failed to read legacy credentials file")
 	}
 	return values, nil
 }
 
+func (s *Store) readFileLocked() (map[string]string, bool, error) {
+	values := make(map[string]string)
+	f, err := openPrivateFile(s.filePath)
+	if err == nil {
+		defer f.Close()
+		raw, readErr := io.ReadAll(io.LimitReader(f, 64*1024))
+		if readErr != nil {
+			return nil, false, errors.New("failed to read credentials file")
+		}
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			return values, false, nil
+		}
+		var parsed map[string]string
+		if jsonErr := json.Unmarshal(raw, &parsed); jsonErr != nil {
+			return nil, false, errors.New("credentials file is malformed")
+		}
+		for k, v := range parsed {
+			if _, allowed := specByEnv[k]; !allowed {
+				continue
+			}
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				values[k] = trimmed
+			}
+		}
+		return values, false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+
+	// Fallback: read legacy providers.env in secretsDir if present and secure.
+	legacyPath := filepath.Join(s.secretsDir, "providers.env")
+	lf, lerr := openPrivateFile(legacyPath)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return values, false, nil
+		}
+		return nil, false, lerr
+	}
+	defer lf.Close()
+	legacyVals, perr := parseLegacyEnv(lf)
+	if perr != nil {
+		return nil, false, perr
+	}
+	return legacyVals, true, nil
+}
+
+func (s *Store) removeLegacyEnvLocked() {
+	legacyPath := filepath.Join(s.secretsDir, "providers.env")
+	if info, err := os.Lstat(legacyPath); err == nil && info.Mode().IsRegular() {
+		_ = os.Remove(legacyPath)
+	}
+}
+
+func (s *Store) readWithMigration() (map[string]string, error) {
+	s.mu.RLock()
+	vals, fromLegacy, err := s.readFileLocked()
+	s.mu.RUnlock()
+	if err != nil || !fromLegacy {
+		return vals, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vals, fromLegacy, err = s.readFileLocked()
+	if err != nil {
+		return nil, err
+	}
+	if fromLegacy {
+		if writeErr := s.writeFileLocked(vals); writeErr == nil {
+			s.removeLegacyEnvLocked()
+		}
+	}
+	return vals, nil
+}
+
 func (s *Store) writeFileLocked(values map[string]string) error {
-	if err := config.EnsurePrivateDir(s.dataDir); err != nil {
-		return err
+	if err := config.EnsurePrivateDir(s.secretsDir); err != nil {
+		return errors.New("failed to prepare credentials directory")
 	}
 	if info, err := os.Lstat(s.filePath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("refusing to overwrite symlinked providers.env")
+			return errors.New("refusing to overwrite symlinked credentials file")
 		}
+		if !info.Mode().IsRegular() {
+			return errors.New("credentials file is not a regular file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("failed to inspect credentials file")
 	}
 
-	var buf strings.Builder
-	buf.WriteString("# Managed by Datagrunt Studio (private mode 0600, stored outside Git)\n")
+	clean := make(map[string]string, len(SupportedProviders))
 	for _, spec := range SupportedProviders {
 		if v := strings.TrimSpace(values[spec.EnvVar]); v != "" {
-			// Single-quote if value contains spaces or shell metacharacters.
-			if strings.ContainsAny(v, " \t#\"'$") {
-				escaped := strings.ReplaceAll(v, "'", "")
-				buf.WriteString(fmt.Sprintf("%s='%s'\n", spec.EnvVar, escaped))
-			} else {
-				buf.WriteString(fmt.Sprintf("%s=%s\n", spec.EnvVar, v))
-			}
+			clean[spec.EnvVar] = v
 		}
 	}
+	payload, err := json.MarshalIndent(clean, "", "  ")
+	if err != nil {
+		return errors.New("failed to encode credentials")
+	}
+	payload = append(payload, '\n')
 
 	randBytes := make([]byte, 8)
 	if _, err := rand.Read(randBytes); err != nil {
-		return err
+		return errors.New("failed to allocate temporary credentials file")
 	}
-	tmpPath := filepath.Join(s.dataDir, ".providers.env.tmp."+hex.EncodeToString(randBytes))
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	tmpPath := filepath.Join(s.secretsDir, ".providers.json.tmp."+hex.EncodeToString(randBytes))
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return fmt.Errorf("create temp providers.env: %w", err)
+		return errors.New("failed to create temporary credentials file")
 	}
-	if _, err := f.WriteString(buf.String()); err != nil {
+	if _, err := f.Write(payload); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return errors.New("failed to write credentials file")
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return errors.New("failed to sync credentials file")
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return errors.New("failed to finalize credentials file")
 	}
-	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return errors.New("failed to set credentials file permissions")
+	}
 	if err := os.Rename(tmpPath, s.filePath); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return errors.New("failed to replace credentials file")
 	}
 	_ = os.Chmod(s.filePath, 0o600)
 	return nil
 }
 
-// Set validates and persists one provider key or Ollama URL in providers.env (0600).
+// Set validates and persists one provider key or Ollama URL in providers.json (0600).
 func (s *Store) Set(provider, rawValue string) error {
 	spec, ok := LookupSpec(provider)
 	if !ok {
@@ -318,16 +523,22 @@ func (s *Store) Set(provider, rawValue string) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	vals, err := s.readFileLocked()
+	vals, fromLegacy, err := s.readFileLocked()
 	if err != nil {
 		return err
 	}
 	vals[spec.EnvVar] = cleanVal
 	delete(s.modelCache, spec.ID)
-	return s.writeFileLocked(vals)
+	if err := s.writeFileLocked(vals); err != nil {
+		return err
+	}
+	if fromLegacy {
+		s.removeLegacyEnvLocked()
+	}
+	return nil
 }
 
-// Delete removes one provider entry from providers.env (does not mutate process env).
+// Delete removes one provider entry from providers.json (does not mutate process env).
 func (s *Store) Delete(provider string) error {
 	spec, ok := LookupSpec(provider)
 	if !ok {
@@ -335,16 +546,22 @@ func (s *Store) Delete(provider string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	vals, err := s.readFileLocked()
+	vals, fromLegacy, err := s.readFileLocked()
 	if err != nil {
 		return err
 	}
 	delete(vals, spec.EnvVar)
 	delete(s.modelCache, spec.ID)
-	return s.writeFileLocked(vals)
+	if err := s.writeFileLocked(vals); err != nil {
+		return err
+	}
+	if fromLegacy {
+		s.removeLegacyEnvLocked()
+	}
+	return nil
 }
 
-// Resolve returns the active value for a provider (process env > providers.env).
+// Resolve returns the active value for a provider (process env > providers.json).
 // Callers must never log or expose the returned value.
 func (s *Store) Resolve(provider string) (string, string) {
 	spec, ok := LookupSpec(provider)
@@ -354,9 +571,7 @@ func (s *Store) Resolve(provider string) (string, string) {
 	if envVal := strings.TrimSpace(os.Getenv(spec.EnvVar)); envVal != "" {
 		return envVal, "env"
 	}
-	s.mu.RLock()
-	vals, err := s.readFileLocked()
-	s.mu.RUnlock()
+	vals, err := s.readWithMigration()
 	if err == nil {
 		if fileVal := strings.TrimSpace(vals[spec.EnvVar]); fileVal != "" {
 			return fileVal, "file"
@@ -370,9 +585,7 @@ func (s *Store) Resolve(provider string) (string, string) {
 
 // Statuses returns write-only status rows safe for UI display.
 func (s *Store) Statuses() []ProviderStatus {
-	s.mu.RLock()
-	fileVals, _ := s.readFileLocked()
-	s.mu.RUnlock()
+	fileVals, _ := s.readWithMigration()
 
 	out := make([]ProviderStatus, 0, len(SupportedProviders))
 	for _, spec := range SupportedProviders {

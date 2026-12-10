@@ -14,13 +14,20 @@ from studio_worker.session_registry import SessionRegistry
 class StudioSession:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or load_settings()
-        self._engine = QueryEngine(self.settings.data_dir / "session.duckdb")
-        self._registry = SessionRegistry(self._engine)
-        self.pdfs = PDFRegistry()
+        self.db_dir = self.settings.data_dir / "db"
         self.parquet_dir = self.settings.data_dir / "parquet"
         self.upload_dir = self.settings.data_dir / "uploads"
         self.export_dir = self.settings.data_dir / "exports"
         self.pdf_dir = self.settings.data_dir / "pdfs"
+        for private_dir in (self.db_dir, self.parquet_dir, self.export_dir):
+            private_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            private_dir.chmod(0o700)
+        self._engine = QueryEngine(
+            self.db_dir / "session.duckdb",
+            allowed_dirs=(self.parquet_dir, self.export_dir),
+        )
+        self._registry = SessionRegistry(self._engine)
+        self.pdfs = PDFRegistry()
         self._seeded = False
 
     def ensure_seeded(self) -> None:

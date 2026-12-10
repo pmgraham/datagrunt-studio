@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -119,7 +120,26 @@ func (s *Server) handleWorkspacePDF(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, http.StatusOK, ui.PDFWorkspace(pdfVM), ui.WorkspaceModeNav("pdf", true))
 }
 
+const maxRationalizeFormBytes = 1 << 20
+
+func multipartFormValue(r *http.Request, key string) string {
+	if r.MultipartForm == nil {
+		return ""
+	}
+	vals := r.MultipartForm.Value[key]
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
 func (s *Server) handleExtractPDF(w http.ResponseWriter, r *http.Request) {
+	if hasQuerySecretParam(r) {
+		pdfVM := s.defaultPDFVM(nil, nil, "pages", nil)
+		pdfVM.ErrorMessage = "Secrets and passwords must be sent in the request body, not the URL query string."
+		s.render(w, r, http.StatusBadRequest, ui.PDFDetailPanel(pdfVM))
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes+2*1024*1024)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		pdfVM := s.defaultPDFVM(nil, nil, "pages", nil)
@@ -153,18 +173,18 @@ func (s *Server) handleExtractPDF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ocr := strings.TrimSpace(r.FormValue("ocr"))
+	ocr := strings.TrimSpace(multipartFormValue(r, "ocr"))
 	switch ocr {
 	case "auto", "always", "never":
 	default:
 		ocr = "auto"
 	}
-	dpi, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("dpi")))
+	dpi, _ := strconv.Atoi(strings.TrimSpace(multipartFormValue(r, "dpi")))
 	if dpi < 72 || dpi > 300 {
 		dpi = 200
 	}
 	// Never log or store PDF passwords.
-	password := r.FormValue("password")
+	password := multipartFormValue(r, "password")
 
 	timeout := s.cfg.PDFTimeout
 	if timeout <= 0 {
@@ -289,7 +309,7 @@ func (s *Server) handlePDFPageImage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.URL.Query().Get("download") == "1" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fmt.Sprintf("page_%04d.png", pageNum)))
+		w.Header().Set("Content-Disposition", contentDispositionAttachment(fmt.Sprintf("page_%04d.png", pageNum)))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, stream.Body)
@@ -316,8 +336,7 @@ func (s *Server) handlePDFFigureImage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.URL.Query().Get("download") == "1" {
-		safeName := security.SanitizeFilename(filename)
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", safeName))
+		w.Header().Set("Content-Disposition", contentDispositionAttachment(filename))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, stream.Body)
@@ -378,10 +397,9 @@ func (s *Server) handleExportPDF(w http.ResponseWriter, r *http.Request) {
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	safeName := security.SanitizeFilename(stream.Filename)
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", safeName))
+	w.Header().Set("Content-Disposition", contentDispositionAttachment(stream.Filename))
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, stream.Body)
 }
@@ -392,16 +410,28 @@ func (s *Server) handleRationalizePDF(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusBadRequest, ui.PDFRationalizeError("Invalid PDF document id."))
 		return
 	}
+	if hasQuerySecretParam(r) {
+		msg := "Secrets must be sent in the request body, not the URL query string."
+		s.setToastTrigger(w, msg, "error", nil)
+		s.render(w, r, http.StatusBadRequest, ui.PDFRationalizeError(msg))
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRationalizeFormBytes)
 	if err := r.ParseForm(); err != nil {
-		s.render(w, r, http.StatusBadRequest, ui.PDFRationalizeError("Invalid form submission."))
+		msg := "Invalid form submission."
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			msg = "Request body exceeds maximum allowed size."
+		}
+		s.render(w, r, http.StatusBadRequest, ui.PDFRationalizeError(msg))
 		return
 	}
 
-	names := r.Form["field_name"]
-	types := r.Form["field_type"]
-	reqs := r.Form["field_required"]
-	keys := r.Form["field_is_key"]
-	descs := r.Form["field_description"]
+	names := r.PostForm["field_name"]
+	types := r.PostForm["field_type"]
+	reqs := r.PostForm["field_required"]
+	keys := r.PostForm["field_is_key"]
+	descs := r.PostForm["field_description"]
 
 	fields := make([]worker.SchemaField, 0, len(names))
 	for i, rawName := range names {
@@ -437,21 +467,21 @@ func (s *Server) handleRationalizePDF(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req := worker.RationalizeRequest{
-		SchemaName:        strings.TrimSpace(r.FormValue("schema_name")),
+		SchemaName:        strings.TrimSpace(r.PostFormValue("schema_name")),
 		Fields:            fields,
-		Prompt:            strings.TrimSpace(r.FormValue("prompt")),
-		Provider:          strings.TrimSpace(r.FormValue("provider")),
-		Model:             strings.TrimSpace(r.FormValue("model")),
-		APIKey:            strings.TrimSpace(r.FormValue("api_key")),
-		BaseURL:           strings.TrimSpace(r.FormValue("base_url")),
-		SecondaryProvider: strings.TrimSpace(r.FormValue("secondary_provider")),
-		SecondaryModel:    strings.TrimSpace(r.FormValue("secondary_model")),
-		SecondaryAPIKey:   strings.TrimSpace(r.FormValue("secondary_api_key")),
-		SecondaryBaseURL:  strings.TrimSpace(r.FormValue("secondary_base_url")),
-		Multimodal:        r.FormValue("multimodal") == "true",
-		IncludeDisputed:   r.FormValue("include_disputed") == "true",
-		ThinkingLevel:     strings.TrimSpace(r.FormValue("thinking_level")),
-		TableName:         strings.TrimSpace(r.FormValue("table_name")),
+		Prompt:            strings.TrimSpace(r.PostFormValue("prompt")),
+		Provider:          strings.TrimSpace(r.PostFormValue("provider")),
+		Model:             strings.TrimSpace(r.PostFormValue("model")),
+		APIKey:            strings.TrimSpace(r.PostFormValue("api_key")),
+		BaseURL:           strings.TrimSpace(r.PostFormValue("base_url")),
+		SecondaryProvider: strings.TrimSpace(r.PostFormValue("secondary_provider")),
+		SecondaryModel:    strings.TrimSpace(r.PostFormValue("secondary_model")),
+		SecondaryAPIKey:   strings.TrimSpace(r.PostFormValue("secondary_api_key")),
+		SecondaryBaseURL:  strings.TrimSpace(r.PostFormValue("secondary_base_url")),
+		Multimodal:        r.PostFormValue("multimodal") == "true",
+		IncludeDisputed:   r.PostFormValue("include_disputed") == "true",
+		ThinkingLevel:     strings.TrimSpace(r.PostFormValue("thinking_level")),
+		TableName:         strings.TrimSpace(r.PostFormValue("table_name")),
 	}
 	if req.ThinkingLevel == "" {
 		req.ThinkingLevel = "LOW"
@@ -462,12 +492,21 @@ func (s *Server) handleRationalizePDF(w http.ResponseWriter, r *http.Request) {
 	if req.Provider == "" {
 		req.Provider = "gemini"
 	}
-	// Resolve saved credentials from private 0600 providers.env when not overridden inline.
+	// Resolve saved credentials from private 0600 credentials file (providers.json) when not overridden inline.
 	if req.Provider == "ollama" {
 		if req.BaseURL == "" {
 			if urlVal, _ := s.secrets.Resolve("ollama"); urlVal != "" {
 				req.BaseURL = urlVal
 			}
+		}
+		if req.BaseURL != "" {
+			normURL, err := secrets.NormalizeOllamaURL(req.BaseURL)
+			if err != nil {
+				s.setToastTrigger(w, err.Error(), "error", nil)
+				s.render(w, r, http.StatusBadRequest, ui.PDFRationalizeError(err.Error()))
+				return
+			}
+			req.BaseURL = normURL
 		}
 	} else if req.APIKey == "" {
 		if keyVal, _ := s.secrets.Resolve(req.Provider); keyVal != "" {
@@ -480,6 +519,15 @@ func (s *Server) handleRationalizePDF(w http.ResponseWriter, r *http.Request) {
 				if urlVal, _ := s.secrets.Resolve("ollama"); urlVal != "" {
 					req.SecondaryBaseURL = urlVal
 				}
+			}
+			if req.SecondaryBaseURL != "" {
+				normURL, err := secrets.NormalizeOllamaURL(req.SecondaryBaseURL)
+				if err != nil {
+					s.setToastTrigger(w, err.Error(), "error", nil)
+					s.render(w, r, http.StatusBadRequest, ui.PDFRationalizeError(err.Error()))
+					return
+				}
+				req.SecondaryBaseURL = normURL
 			}
 		} else if req.SecondaryAPIKey == "" {
 			if keyVal, _ := s.secrets.Resolve(req.SecondaryProvider); keyVal != "" {

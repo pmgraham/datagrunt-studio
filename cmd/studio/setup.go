@@ -3,11 +3,15 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/pmgraham/datagrunt-studio/internal/config"
 	"github.com/pmgraham/datagrunt-studio/internal/secrets"
@@ -18,11 +22,11 @@ func runSetupCLI() error {
 	if err != nil {
 		return err
 	}
-	store := secrets.NewStore(cfg.DataDir)
+	store := secrets.NewStore(cfg.SecretsDir)
 	reader := bufio.NewReader(os.Stdin)
 
 	fmt.Println("Datagrunt Studio — Provider API Key Setup")
-	fmt.Printf("Private credentials file (chmod 0600, outside Git): %s\n\n", store.FilePath())
+	fmt.Printf("Private credentials file (chmod 0600, outside Git): %s\n\n", store.DisplayPath())
 	fmt.Println("Press Enter to keep the current value, or type 'clear' to remove a saved entry.")
 	fmt.Println()
 
@@ -108,27 +112,56 @@ func runSetupCLI() error {
 	return nil
 }
 
-// readHiddenLine disables terminal echo via stty when stdin is an interactive TTY.
+// readHiddenLine reads a secret from stdin with terminal echo disabled via
+// golang.org/x/term when connected to a TTY, restoring terminal state on
+// SIGINT/SIGTERM and failing closed if echo cannot be disabled on a TTY.
 func readHiddenLine(reader *bufio.Reader) (string, error) {
-	fi, err := os.Stdin.Stat()
-	isTTY := err == nil && (fi.Mode()&os.ModeCharDevice) != 0
-	if isTTY {
-		_ = setTerminalEcho(false)
-		defer func() { _ = setTerminalEcho(true) }()
+	fd := int(os.Stdin.Fd())
+	fi, statErr := os.Stdin.Stat()
+	isCharDevice := statErr == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	isTerm := term.IsTerminal(fd)
+
+	if isCharDevice && !isTerm {
+		return "", errors.New("stdin is a character device that does not support disabling terminal echo; refusing to read secret")
 	}
+	if isTerm {
+		oldState, err := term.GetState(fd)
+		if err != nil {
+			return "", fmt.Errorf("cannot inspect terminal state to disable echo: %w", err)
+		}
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		defer func() {
+			signal.Stop(sigCh)
+			_ = term.Restore(fd, oldState)
+		}()
+
+		type readResult struct {
+			raw []byte
+			err error
+		}
+		resCh := make(chan readResult, 1)
+		go func() {
+			raw, readErr := term.ReadPassword(fd)
+			resCh <- readResult{raw: raw, err: readErr}
+		}()
+
+		select {
+		case sig := <-sigCh:
+			_ = term.Restore(fd, oldState)
+			return "", fmt.Errorf("aborted by signal %s", sig)
+		case res := <-resCh:
+			_ = term.Restore(fd, oldState)
+			if res.err != nil {
+				return "", fmt.Errorf("failed to read secret with terminal echo disabled: %w", res.err)
+			}
+			return string(res.raw), nil
+		}
+	}
+
 	line, readErr := reader.ReadString('\n')
 	if readErr != nil && len(line) == 0 {
 		return "", readErr
 	}
 	return strings.TrimRight(line, "\r\n"), nil
-}
-
-func setTerminalEcho(enabled bool) error {
-	flag := "-echo"
-	if enabled {
-		flag = "echo"
-	}
-	cmd := exec.Command("stty", flag)
-	cmd.Stdin = os.Stdin
-	return cmd.Run()
 }

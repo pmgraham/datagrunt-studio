@@ -105,8 +105,9 @@ def _synchronized(method):
 
 
 class QueryEngine:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, allowed_dirs: tuple[Path, ...] | list[Path] | None = None):
         self._db_path = db_path
+        self._allowed_dirs: tuple[Path, ...] = tuple(allowed_dirs) if allowed_dirs is not None else ()
         self._con_obj: duckdb.DuckDBPyConnection | None = None
         self._catalog: str | None = None
         self._lock = threading.RLock()
@@ -116,15 +117,17 @@ class QueryEngine:
         if self._con_obj is None:
             with self._lock:
                 if self._con_obj is None:
-                    self._db_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    for allowed_dir in self._allowed_dirs:
+                        allowed_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                     con = duckdb.connect(str(self._db_path))
                     self._apply_sandbox(con)
                     self._con_obj = con
         return self._con_obj
 
     def _apply_sandbox(self, con: duckdb.DuckDBPyConnection) -> None:
-        """Confine DuckDB file access strictly to the private session data dir."""
-        con.execute("SET allowed_directories=?", [[str(self._db_path.parent)]])
+        """Confine DuckDB file access strictly to the explicit allowed directories."""
+        con.execute("SET allowed_directories=?", [[str(d) for d in self._allowed_dirs]])
         con.execute("SET enable_external_access=false")
         con.execute("SET lock_configuration=true")
 
@@ -288,9 +291,10 @@ class QueryEngine:
     @_synchronized
     def export_parquet(self, sql: str, out_path: Path) -> Path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        escaped_path = out_path.as_posix().replace("'", "''")
         self._con.execute(f"CREATE OR REPLACE TEMP VIEW {_EXPORT_VIEW} AS ({sql})")
         try:
-            self._con.execute(f"COPY (SELECT * FROM {_EXPORT_VIEW}) TO '{out_path.as_posix()}' (FORMAT PARQUET)")
+            self._con.execute(f"COPY (SELECT * FROM {_EXPORT_VIEW}) TO '{escaped_path}' (FORMAT PARQUET)")
         except duckdb.Error as exc:
             raise ExportWriteError(str(exc)) from exc
         finally:
@@ -315,7 +319,7 @@ class QueryEngine:
 
     @_synchronized
     def set_search_path(self, path: str) -> None:
-        self._con.execute(f"SET search_path = '{path}'")
+        self._con.execute("SET search_path = ?", [path])
 
     @_synchronized
     def create_schema(self, schema: str) -> None:

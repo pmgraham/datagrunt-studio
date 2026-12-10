@@ -51,6 +51,50 @@ _SHORT_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{7,40}$")
 _GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/@~^][A-Za-z0-9._/@~^-]*$")
 _GIT_TIMEOUT_SECONDS: Final[float] = 30.0
 _MAX_DIFF_CHARS: Final[int] = 25_000
+_SCRUBBED_ENV_VARS: Final[tuple[str, ...]] = (
+    "SITE_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "SITE_APP_PRIVATE_KEY",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+)
+_TOOL_PATH_ARG_KEYS: Final[tuple[str, ...]] = (
+    "path",
+    "file_path",
+    "directory_path",
+    "TargetFile",
+    "output_path",
+    "script_path",
+    "ScriptPath",
+    "Path",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+)
+_SENSITIVE_FILENAMES: Final[frozenset[str]] = frozenset(
+    {
+        ".env",
+        "providers.env",
+        "providers.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials.json",
+    }
+)
+_SENSITIVE_SUFFIXES: Final[tuple[str, ...]] = (".pem", ".key", ".p12", ".pfx")
+_SENSITIVE_DIR_PARTS: Final[frozenset[str]] = frozenset(
+    {
+        ".git",
+        ".antigravity_sessions",
+        ".antigravity_brain",
+    }
+)
 
 _SCHEME_RE: Final[re.Pattern[str]] = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
 _FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
@@ -523,6 +567,151 @@ def is_retryable_model_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _RETRYABLE_ERROR_MARKERS)
 
 
+def scrub_sensitive_env() -> list[str]:
+    """Remove repository push tokens and git auth headers from os.environ before agent launch."""
+    removed: list[str] = []
+    for key in _SCRUBBED_ENV_VARS:
+        if os.environ.pop(key, None) is not None:
+            removed.append(key)
+    return removed
+
+
+def _extract_tool_paths(args: object) -> list[str] | None:
+    """Extract all non-empty string path arguments from a tool call payload, failing closed."""
+    if not isinstance(args, dict):
+        return None
+    paths: list[str] = []
+    for key in _TOOL_PATH_ARG_KEYS:
+        if key not in args or args[key] is None:
+            continue
+        val = args[key]
+        if not isinstance(val, str) or not val.strip():
+            return None
+        paths.append(val.strip())
+    return paths or None
+
+
+def _resolve_tool_path(raw: str, *, base_dir: Path) -> Path | None:
+    """Resolve a tool path argument, rejecting NUL bytes and non-file URI schemes."""
+    if "\x00" in raw:
+        return None
+    normalized = raw
+    if normalized.lower().startswith("file://"):
+        if not normalized.lower().startswith("file:///"):
+            return None
+        normalized = normalized[len("file://") :]
+    elif _SCHEME_RE.match(normalized):
+        return None
+
+    candidate = Path(normalized).expanduser() if normalized.startswith("~") else Path(normalized)
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    try:
+        return candidate.resolve()
+    except OSError:
+        return None
+
+
+def _is_sensitive_path(resolved: Path) -> bool:
+    """Return True if a path points to credentials, git internals, or agent session state."""
+    if any(part in _SENSITIVE_DIR_PARTS for part in resolved.parts):
+        return True
+    name = resolved.name.lower()
+    if name == ".env.example":
+        return False
+    if name in _SENSITIVE_FILENAMES or name.startswith(".env."):
+        return True
+    return name.endswith(_SENSITIVE_SUFFIXES)
+
+
+def _is_allowed_read_path(args: object, *, repo_dir: Path, site_dir: Path) -> bool:
+    """Allow file reads strictly under repo_dir or site_dir/content, excluding sensitive files."""
+    paths = _extract_tool_paths(args)
+    if not paths:
+        return False
+    resolved_repo = repo_dir.resolve()
+    content_dir = (site_dir / "content").resolve()
+    allowed_roots = (resolved_repo, content_dir)
+    for raw in paths:
+        resolved = _resolve_tool_path(raw, base_dir=resolved_repo)
+        if resolved is None:
+            return False
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            return False
+        if _is_sensitive_path(resolved):
+            return False
+    return True
+
+
+def _is_allowed_write_path(args: object, *, repo_dir: Path, site_dir: Path) -> bool:
+    """Allow file writes strictly inside site_dir/content, excluding sensitive files."""
+    paths = _extract_tool_paths(args)
+    if not paths:
+        return False
+    resolved_repo = repo_dir.resolve()
+    content_dir = (site_dir / "content").resolve()
+    for raw in paths:
+        resolved = _resolve_tool_path(raw, base_dir=resolved_repo)
+        if resolved is None or resolved == content_dir:
+            return False
+        if not resolved.is_relative_to(content_dir):
+            return False
+        if _is_sensitive_path(resolved):
+            return False
+    return True
+
+
+def build_agent_policies(
+    *,
+    repo_dir: Path,
+    site_dir: Path,
+    policy_module: object | None = None,
+) -> list[object]:
+    """Build deny-by-default Antigravity tool policies for release-notes generation.
+
+    Narrowest policy set supported by ``google-antigravity==0.1.24``:
+    - ``deny_all()`` catch-all denying any tool not explicitly allowed.
+    - Explicit ``deny("run_command")`` blocking arbitrary shell execution.
+    - ``workspace_only([repo_dir, site_dir])`` for platform-level workspace containment.
+    - Scoped read tools (``view_file``, ``list_directory``, ``search_directory``, ``find_file``)
+      restricted to ``repo_dir`` and ``site_dir/content`` (excluding credentials and ``.git``).
+    - Scoped write tools (``create_file``, ``edit_file``) restricted strictly to ``site_dir/content``.
+    - ``finish`` allowed for normal turn completion.
+    """
+    if policy_module is None:
+        from google.antigravity.hooks import policy as policy_module
+
+    resolved_repo = repo_dir.resolve()
+    resolved_site = site_dir.resolve()
+
+    def _allow_read(args: dict[str, object]) -> bool:
+        return _is_allowed_read_path(args, repo_dir=resolved_repo, site_dir=resolved_site)
+
+    def _allow_write(args: dict[str, object]) -> bool:
+        return _is_allowed_write_path(args, repo_dir=resolved_repo, site_dir=resolved_site)
+
+    policies: list[object] = [
+        policy_module.deny_all(),
+        policy_module.deny(
+            "run_command",
+            name="deny_shell_execution",
+            reason="Shell command execution is disabled for release-notes generation.",
+        ),
+    ]
+    workspace_only = getattr(policy_module, "workspace_only", None)
+    if callable(workspace_only):
+        policies.extend(workspace_only([resolved_repo, resolved_site]))
+
+    for tool_name in ("view_file", "list_directory", "search_directory", "find_file"):
+        policies.append(policy_module.allow(tool_name, when=_allow_read, name=f"allow_{tool_name}_scoped"))
+
+    for tool_name in ("create_file", "edit_file"):
+        policies.append(policy_module.allow(tool_name, when=_allow_write, name=f"allow_{tool_name}_content_only"))
+
+    policies.append(policy_module.allow("finish", name="allow_finish"))
+    return policies
+
+
 async def _chat_with_model(
     model_name: str,
     *,
@@ -530,19 +719,37 @@ async def _chat_with_model(
     prompt: str,
     app_data_dir: str,
     save_dir: str,
+    repo_dir: Path,
+    site_dir: Path,
     use_vertex: bool,
     gcp_project: str | None,
     gcp_location: str,
 ) -> str:
-    from google.antigravity import Agent, LocalAgentConfig
+    from google.antigravity import Agent, BuiltinTools, CapabilitiesConfig, LocalAgentConfig
     from google.antigravity.hooks import policy
+
+    capabilities = CapabilitiesConfig(
+        enable_subagents=False,
+        enabled_tools=[
+            BuiltinTools.VIEW_FILE,
+            BuiltinTools.CREATE_FILE,
+            BuiltinTools.EDIT_FILE,
+            BuiltinTools.LIST_DIR,
+            BuiltinTools.SEARCH_DIR,
+            BuiltinTools.FIND_FILE,
+            BuiltinTools.FINISH,
+        ],
+    )
+    policies = build_agent_policies(repo_dir=repo_dir, site_dir=site_dir, policy_module=policy)
 
     config_kwargs: dict[str, object] = {
         "model": model_name,
         "system_instructions": system_instructions,
         "app_data_dir": app_data_dir,
         "save_dir": save_dir,
-        "policies": [policy.allow_all()],
+        "workspaces": [str(repo_dir.resolve()), str(site_dir.resolve())],
+        "capabilities": capabilities,
+        "policies": policies,
     }
     if use_vertex:
         config_kwargs["vertex"] = True
@@ -570,6 +777,8 @@ async def run_agent(
     models: Sequence[str] | None = None,
 ) -> str:
     """Run the Antigravity SDK Agent to publish Studio release notes, falling back across models on 429/503."""
+    scrub_sensitive_env()
+
     save_dir = str(repo_dir / ".antigravity_sessions")
     app_data_dir = str(repo_dir / ".antigravity_brain")
     site_dir = Path(os.environ.get("DATAGRUNT_SITE_DIR", repo_dir.parent / "datagrunt-site")).resolve()
@@ -614,6 +823,8 @@ Please write Datagrunt Studio release notes for the merge to main at commit {sho
                 prompt=prompt,
                 app_data_dir=app_data_dir,
                 save_dir=save_dir,
+                repo_dir=repo_dir,
+                site_dir=site_dir,
                 use_vertex=use_vertex,
                 gcp_project=gcp_project,
                 gcp_location=gcp_location,

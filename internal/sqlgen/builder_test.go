@@ -61,3 +61,40 @@ func TestBuildJoinSQLAndPythonCodegen(t *testing.T) {
 		t.Fatalf("expected Datagrunt readers in python snippet:\n%s", py)
 	}
 }
+
+func TestBuildPythonSnippetEscapesTableNamesAndTripleQuotes(t *testing.T) {
+	evilTable := `imported.my "pwned") + __import__('os').system('id') #`
+	evilSQL := "SELECT 'a\\b', \"\"\" + __import__('os').system('id') + \"\"\" FROM t"
+
+	py := sqlgen.BuildPythonSnippet([]sqlgen.DatasetRef{
+		{Name: `bad"file.csv`, SourceType: "csv", ShortTable: evilTable},
+	}, evilSQL)
+
+	// The CREATE TABLE call must safely quote internal double quotes (no raw breakout).
+	if strings.Contains(py, `con.execute("CREATE OR REPLACE TABLE imported."my`) {
+		t.Fatalf("unescaped double quote broke out of con.execute string:\n%s", py)
+	}
+	expectedCreate := `con.execute("CREATE OR REPLACE TABLE imported.\"my \"\"pwned\"\") + __import__('os')\".\"system('id') #\" AS SELECT * FROM _tmp")`
+	if !strings.Contains(py, expectedCreate) {
+		t.Fatalf("expected %q-escaped CREATE TABLE statement:\nwant: %s\ngot:\n%s", "%q", expectedCreate, py)
+	}
+
+	// Backslashes and triple-quotes in SQL must be escaped inside """...""".
+	if !strings.Contains(py, `SELECT 'a\\b', \"\"\" + __import__('os').system('id') + \"\"\" FROM t`) {
+		t.Fatalf("expected escaped backslashes and triple-quotes in SQL block, got:\n%s", py)
+	}
+	// Exactly two unescaped triple-quote delimiters (opening and closing of sql = """...""").
+	sqlIdx := strings.Index(py, "sql = \"\"\"\n")
+	if sqlIdx < 0 {
+		t.Fatalf("missing sql triple-quoted block:\n%s", py)
+	}
+	rest := py[sqlIdx+len("sql = \"\"\"\n"):]
+	closeIdx := strings.Index(rest, "\n\"\"\"\n")
+	if closeIdx < 0 {
+		t.Fatalf("missing closing triple-quote:\n%s", py)
+	}
+	inner := rest[:closeIdx]
+	if strings.Contains(inner, `"""`) {
+		t.Fatalf("raw unescaped triple-quote found inside sql literal: %q", inner)
+	}
+}

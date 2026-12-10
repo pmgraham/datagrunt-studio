@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 var allowedExtensions = map[string]bool{
@@ -28,16 +29,23 @@ var (
 	}
 )
 
-// SanitizeFilename strips directory components and traversal sequences.
+// SanitizeFilename strips directory components, traversal sequences, quotes,
+// and control characters.
 func SanitizeFilename(raw string) string {
 	// Normalize both POSIX and Windows separators before taking basename.
 	replaced := strings.ReplaceAll(raw, "\\", "/")
 	base := filepath.Base(replaced)
-	base = strings.TrimSpace(base)
-	if base == "" || base == "." || base == ".." || base == "/" {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '"' || r == '\'' || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, base)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || cleaned == "/" {
 		return "upload.csv"
 	}
-	return base
+	return cleaned
 }
 
 // ValidateUpload verifies extension allow-list and content magic bytes.

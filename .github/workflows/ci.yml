@@ -8,12 +8,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   worker:
     name: Python worker (pytest + ruff)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
 
       - name: Install tesseract-ocr for PDF OCR support
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
@@ -43,12 +50,15 @@ jobs:
 
   go:
     name: Go web app (vet + test -race + smoke)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
@@ -71,6 +81,7 @@ jobs:
 
       - name: Build & live loopback smoke test
         run: |
+          set -euo pipefail
           mkdir -p bin
           go build -trimpath -o bin/studio ./cmd/studio
           ./scripts/smoke.sh

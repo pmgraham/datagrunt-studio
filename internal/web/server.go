@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -34,10 +35,14 @@ type Server struct {
 
 // NewServer constructs a fully wired Datagrunt Studio HTTP server.
 func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Server {
+	secretsDir := cfg.SecretsDir
+	if secretsDir == "" {
+		secretsDir = cfg.DataDir
+	}
 	s := &Server{
 		cfg:     cfg,
 		worker:  client,
-		secrets: secrets.NewStore(cfg.DataDir),
+		secrets: secrets.NewStore(secretsDir),
 		logger:  logger,
 	}
 
@@ -85,7 +90,9 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Se
 	limiter := security.NewRateLimiter(30, 80)
 	s.handler = security.HeadersMiddleware(
 		limiter.Middleware(
-			security.CSRFMiddleware(mux),
+			security.HostValidationMiddleware(cfg.Port, cfg.AllowNonLoopback)(
+				security.CSRFMiddlewareWithOptions(cfg.TrustHTTPSProxy)(mux),
+			),
 		),
 	)
 	return s
@@ -127,6 +134,31 @@ func safeErrorMessage(err error, fallback string) string {
 		return apiErr.Detail
 	}
 	return fallback
+}
+
+var forbiddenQuerySecretParams = map[string]bool{
+	"value":             true,
+	"password":          true,
+	"api_key":           true,
+	"secondary_api_key": true,
+}
+
+func hasQuerySecretParam(r *http.Request) bool {
+	for k := range r.URL.Query() {
+		if forbiddenQuerySecretParams[strings.ToLower(k)] {
+			return true
+		}
+	}
+	return false
+}
+
+func contentDispositionAttachment(filename string) string {
+	safeName := security.SanitizeFilename(filename)
+	cd := mime.FormatMediaType("attachment", map[string]string{"filename": safeName})
+	if cd == "" {
+		return `attachment; filename="download"`
+	}
+	return cd
 }
 
 func (s *Server) buildPageVM(ctx context.Context) (ui.PageVM, error) {

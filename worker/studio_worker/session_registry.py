@@ -191,10 +191,10 @@ class SessionRegistry:
     def update_search_path(self) -> None:
         schemas = ["main", "imported", "transformed"]
         for ds in self._datasets.values():
-            if ds.schema_name not in schemas:
+            if ds.schema_name and ds.schema_name not in schemas:
                 schemas.append(ds.schema_name)
-        valid = [s for s in schemas if s]
-        self._engine.set_search_path(",".join(valid))
+        quoted = ['"' + s.replace('"', '""') + '"' for s in schemas if s]
+        self._engine.set_search_path(",".join(quoted))
 
     def reset(self) -> None:
         self._datasets.clear()

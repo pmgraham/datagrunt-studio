@@ -13,6 +13,7 @@ import datagrunt
 import duckdb
 from datagrunt.rationalization import RationalizationError
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -179,16 +180,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Datagrunt Studio Worker", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.session = session
 
-    # Enforce per-launch shared bearer token on all non-health endpoints.
+    # Enforce per-launch shared bearer token on all non-health endpoints (fail closed).
     token = session.settings.worker_token
 
     @app.middleware("http")
     async def require_worker_token(request: Request, call_next):
-        if token and request.url.path != "/health":
+        if request.url.path != "/health":
             provided = request.headers.get("x-worker-token", "")
-            if not hmac.compare_digest(provided, token):
+            if not token or not hmac.compare_digest(provided, token):
                 return JSONResponse({"detail": "Unauthorized worker request."}, status_code=401)
         return await call_next(request)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse({"detail": "Invalid request parameters."}, status_code=422)
 
     def _staged_path(staged_id: str) -> Path | None:
         if not _STAGED_ID_RE.match(staged_id):
@@ -815,6 +820,3 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     return app
-
-
-app = create_app()

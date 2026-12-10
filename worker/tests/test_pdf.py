@@ -117,6 +117,53 @@ def test_ollama_url_rejects_remote_http() -> None:
     assert p.model_id.startswith("ollama:")
 
 
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://user:pass@127.0.0.1:11434",
+        "http://@127.0.0.1:11434",
+        "https://user@ollama.example.com",
+        "http://127.0.0.1:8001/health?",
+        "http://127.0.0.1:11434/?foo=bar",
+        "https://ollama.example.com/?x=1",
+        "http://127.0.0.1:11434/#frag",
+        "http://127.0.0.1:11434/#",
+        "https://ollama.example.com/#frag",
+        "http://ollama.example.com:11434",
+        "ftp://127.0.0.1:11434",
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://172.16.0.1:11434",
+        "https://192.168.1.1:11434",
+        "https://127.0.0.1:11434",
+        "https://[::1]:11434",
+        "https://[fe80::1]:11434",
+        "https://[fc00::1]:11434",
+        "https://0.0.0.0:11434",
+        "https://224.0.0.1:11434",
+        "https://[::ffff:169.254.169.254]:443",
+        "https://100.64.0.1:11434",
+    ],
+)
+def test_ollama_url_hardening_rejects_unsafe_urls(bad_url: str) -> None:
+    with pytest.raises(ValueError):
+        pdf_svc._normalize_ollama_url(bad_url)
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("http://127.0.0.1:11434", "http://127.0.0.1:11434/v1"),
+        ("http://localhost:11434/", "http://localhost:11434/v1"),
+        ("http://[::1]:11434/v1", "http://[::1]:11434/v1"),
+        ("https://ollama.example.com", "https://ollama.example.com/v1"),
+        ("https://93.184.216.34:11434", "https://93.184.216.34:11434/v1"),
+    ],
+)
+def test_ollama_url_hardening_allows_safe_urls(raw_url: str, expected: str) -> None:
+    assert pdf_svc._normalize_ollama_url(raw_url) == expected
+
+
 def test_pdf_extract_inspect_export_and_delete(worker_client: TestClient) -> None:
     pdf_bytes = _make_sample_pdf_bytes(
         [

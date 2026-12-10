@@ -89,7 +89,7 @@ def load_settings() -> Settings:
     return Settings(
         data_dir=data_dir,
         seed_dir=default_seed_dir(),
-        worker_token=os.environ.get("STUDIO_WORKER_TOKEN", ""),
+        worker_token=os.environ.pop("STUDIO_WORKER_TOKEN", "").strip(),
         result_row_cap=_parse_int_env("STUDIO_RESULT_ROW_CAP", 200, minimum=1),
         max_upload_bytes=max_mb * 1024 * 1024,
         max_uncompressed_bytes=max(DEFAULT_MAX_UNCOMPRESSED_BYTES, max_mb * 4 * 1024 * 1024),
