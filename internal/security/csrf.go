@@ -47,54 +47,64 @@ func IsCrossSite(r *http.Request) bool {
 // CSRFMiddleware enforces an HTTP method allow-list, Origin/Sec-Fetch-Site check,
 // and constant-time double-submit CSRF token validation on every mutating request.
 func CSRFMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !allowedMethods[r.Method] {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
+	return CSRFMiddlewareWithOptions(false)(next)
+}
 
-		token := ""
-		if c, err := r.Cookie(csrfCookieName); err == nil && len(c.Value) >= 32 {
-			token = c.Value
-		}
+// CSRFMiddlewareWithOptions returns CSRF middleware that optionally trusts
+// X-Forwarded-Proto: https from a TLS-terminating reverse proxy when setting
+// the Secure flag on the CSRF cookie.
+func CSRFMiddlewareWithOptions(trustHTTPSProxy bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !allowedMethods[r.Method] {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
 
-		if mutatingMethods[r.Method] {
-			if IsCrossSite(r) {
-				http.Error(w, "cross-site request blocked", http.StatusForbidden)
-				return
+			token := ""
+			if c, err := r.Cookie(csrfCookieName); err == nil && len(c.Value) >= 32 {
+				token = c.Value
 			}
-			if token == "" {
-				http.Error(w, "missing CSRF session cookie", http.StatusForbidden)
-				return
-			}
-			provided := strings.TrimSpace(r.Header.Get(csrfHeaderName))
-			if provided == "" && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
-				_ = r.ParseForm()
-				provided = strings.TrimSpace(r.PostFormValue(csrfFormField))
-			}
-			if len(provided) != len(token) || subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
-				http.Error(w, "invalid CSRF token", http.StatusForbidden)
-				return
-			}
-		} else if token == "" {
-			generated, err := RandomToken(32)
-			if err != nil {
-				http.Error(w, "internal security error", http.StatusInternalServerError)
-				return
-			}
-			token = generated
-			http.SetCookie(w, &http.Cookie{
-				Name:     csrfCookieName,
-				Value:    token,
-				Path:     "/",
-				HttpOnly: true,
-				Secure:   r.TLS != nil,
-				SameSite: http.SameSiteLaxMode,
-				MaxAge:   8 * 60 * 60, // 8h bounded session lifetime
-			})
-		}
 
-		ctx := context.WithValue(r.Context(), csrfKey, token)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
+			if mutatingMethods[r.Method] {
+				if IsCrossSite(r) {
+					http.Error(w, "cross-site request blocked", http.StatusForbidden)
+					return
+				}
+				if token == "" {
+					http.Error(w, "missing CSRF session cookie", http.StatusForbidden)
+					return
+				}
+				provided := strings.TrimSpace(r.Header.Get(csrfHeaderName))
+				if provided == "" && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+					_ = r.ParseForm()
+					provided = strings.TrimSpace(r.PostFormValue(csrfFormField))
+				}
+				if len(provided) != len(token) || subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
+					http.Error(w, "invalid CSRF token", http.StatusForbidden)
+					return
+				}
+			} else if token == "" {
+				generated, err := RandomToken(32)
+				if err != nil {
+					http.Error(w, "internal security error", http.StatusInternalServerError)
+					return
+				}
+				token = generated
+				isSecure := r.TLS != nil || (trustHTTPSProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
+				http.SetCookie(w, &http.Cookie{
+					Name:     csrfCookieName,
+					Value:    token,
+					Path:     "/",
+					HttpOnly: true,
+					Secure:   isSecure,
+					SameSite: http.SameSiteLaxMode,
+					MaxAge:   8 * 60 * 60, // 8h bounded session lifetime
+				})
+			}
+
+			ctx := context.WithValue(r.Context(), csrfKey, token)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 }

@@ -24,7 +24,7 @@ Switch to **PDF Studio** in the top bar to:
 
 ```bash
 make worker-sync
-make setup    # optional: configure AI provider API keys in private 0600 providers.env
+make setup    # optional: configure AI provider API keys in private 0600 providers.json (STUDIO_SECRETS_DIR)
 make dev
 ```
 
@@ -53,4 +53,4 @@ make css      # rebuild internal/ui/static/app.css with Tailwind standalone CLI
 
 ## Security
 
-Datagrunt Studio binds to `127.0.0.1` by default, stores session files in a `0700` XDG data directory, sandboxes DuckDB (`enable_external_access=false`, `lock_configuration=true`), enforces strict CSP (`script-src 'self' 'nonce-...'`), CSRF tokens + `Sec-Fetch-Site`/`Origin` checks, and magic-byte upload validation. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+Datagrunt Studio binds to `127.0.0.1` by default, enforces loopback `Host` header validation against DNS rebinding, stores session files in a `0700` XDG data directory (`STUDIO_DATA_DIR`), keeps AI provider credentials in a separate `0700` secrets directory (`STUDIO_SECRETS_DIR`, defaulting to `~/.config/datagrunt-studio/providers.json` mode `0600`) completely outside DuckDB's `allowed_directories` sandbox (`enable_external_access=false`, `lock_configuration=true`), enforces strict CSP (`script-src 'self' 'nonce-...'`), CSRF tokens + `Sec-Fetch-Site`/`Origin` checks (set `STUDIO_TRUST_HTTPS_PROXY=1` behind a TLS-terminating reverse proxy for `Secure` cookies), and magic-byte upload validation. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.

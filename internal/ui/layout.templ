@@ -12,7 +12,7 @@ templ StudioPage(vm PageVM) {
 			<meta name="color-scheme" content="light dark"/>
 			<script nonce={ security.Nonce(ctx) }>try{var s=localStorage.getItem("color-scheme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s;}catch(e){}</script>
 			<meta name="csrf-token" content={ security.CSRFToken(ctx) }/>
-			<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'/>
+			<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyCacheSize":0}'/>
 			<link rel="stylesheet" href={ "/static/app.css?v=" + AssetVersion() }/>
 			<script src="/static/htmx.min.js" defer></script>
 			<script src={ "/static/app.js?v=" + AssetVersion() } defer></script>

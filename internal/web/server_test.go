@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,9 +20,15 @@ import (
 	"github.com/pmgraham/datagrunt-studio/internal/worker"
 )
 
+const testOrigin = "http://127.0.0.1:3000"
+
 type fakeWorker struct {
-	datasets        []worker.Dataset
-	lastRationalize worker.RationalizeRequest
+	datasets          []worker.Dataset
+	lastRationalize   worker.RationalizeRequest
+	rationalizeCalled bool
+	lastPDFExtract    worker.PDFExtractOptions
+	exportFilename    string
+	pdfExportFilename string
 }
 
 func (f *fakeWorker) Health(_ context.Context) (worker.HealthInfo, error) {
@@ -94,10 +102,14 @@ func (f *fakeWorker) PageQuery(_ context.Context, req worker.PageRequest) (worke
 }
 
 func (f *fakeWorker) Export(_ context.Context, req worker.ExportRequest) (*worker.ExportStream, error) {
+	fn := req.Filename + "." + req.Format
+	if f.exportFilename != "" {
+		fn = f.exportFilename
+	}
 	return &worker.ExportStream{
 		Body:        io.NopCloser(strings.NewReader("id,sku\n1,test\n")),
 		ContentType: "text/csv; charset=utf-8",
-		Filename:    req.Filename + "." + req.Format,
+		Filename:    fn,
 	}, nil
 }
 
@@ -139,6 +151,7 @@ func (f *fakeWorker) GetPDF(_ context.Context, docID string) (worker.PDFDetailRe
 }
 
 func (f *fakeWorker) ExtractPDF(_ context.Context, file worker.UploadPart, opts worker.PDFExtractOptions) (worker.PDFExtractResponse, error) {
+	f.lastPDFExtract = opts
 	_, _ = io.Copy(io.Discard, file.Reader)
 	doc := worker.PDFDocumentDetail{
 		DocID:         "22222222222222222222222222222222",
@@ -187,14 +200,19 @@ func (f *fakeWorker) FetchPDFFigureImage(_ context.Context, _ string, name strin
 }
 
 func (f *fakeWorker) ExportPDF(_ context.Context, _ string, format string) (*worker.ExportStream, error) {
+	fn := "invoice." + format
+	if f.pdfExportFilename != "" {
+		fn = f.pdfExportFilename
+	}
 	return &worker.ExportStream{
 		Body:        io.NopCloser(strings.NewReader("# Exported PDF\n")),
 		ContentType: "text/markdown; charset=utf-8",
-		Filename:    "invoice." + format,
+		Filename:    fn,
 	}, nil
 }
 
 func (f *fakeWorker) RationalizePDF(_ context.Context, _ string, req worker.RationalizeRequest) (worker.RationalizeResponse, error) {
+	f.rationalizeCalled = true
 	f.lastRationalize = req
 	ds := &worker.Dataset{ID: "rat1", ShortTable: "rationalized.invoice_rationalized", RowCount: 1}
 	return worker.RationalizeResponse{
@@ -239,14 +257,14 @@ func newTestServer() (*web.Server, *http.Cookie) {
 	}
 	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
 	return srv, rec.Result().Cookies()[0]
 }
 
 func TestHomeRendersEscapedHTMLAndStrictHeaders(t *testing.T) {
 	srv, _ := newTestServer()
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
@@ -278,7 +296,7 @@ func TestQueryRunAndExportEnforceCSRFAndDownloadHeaders(t *testing.T) {
 
 	// Run query with valid CSRF
 	form := url.Values{"sql": {"SELECT * FROM imported.raw_sales_data"}}
-	req := httptest.NewRequest(http.MethodPost, "/query/run", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, testOrigin+"/query/run", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	req.AddCookie(csrfCookie)
@@ -298,7 +316,7 @@ func TestQueryRunAndExportEnforceCSRFAndDownloadHeaders(t *testing.T) {
 		"format":     {"csv"},
 		"filename":   {"sales"},
 	}
-	expReq := httptest.NewRequest(http.MethodPost, "/export", strings.NewReader(expForm.Encode()))
+	expReq := httptest.NewRequest(http.MethodPost, testOrigin+"/export", strings.NewReader(expForm.Encode()))
 	expReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	expReq.AddCookie(csrfCookie)
 	expRec := httptest.NewRecorder()
@@ -324,7 +342,7 @@ func TestStageUploadRejectsFakeParquetAndAcceptsCSV(t *testing.T) {
 		_, _ = fw.Write(data)
 		_ = mw.Close()
 
-		req := httptest.NewRequest(http.MethodPost, "/datasets/stage", &buf)
+		req := httptest.NewRequest(http.MethodPost, testOrigin+"/datasets/stage", &buf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
 		req.AddCookie(csrfCookie)
@@ -352,7 +370,7 @@ func TestPagePartialSwapPreservesSearchInputFocus(t *testing.T) {
 		"search": {"East"},
 		"limit":  {"50"},
 	}
-	req := httptest.NewRequest(http.MethodPost, "/query/page", strings.NewReader(form.Encode()))
+	req := httptest.NewRequest(http.MethodPost, testOrigin+"/query/page", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	req.Header.Set("HX-Target", "results-table-container")
@@ -379,7 +397,7 @@ func TestPDFWorkspaceExtractRationalizeAndProxy(t *testing.T) {
 	srv, csrfCookie := newTestServer()
 
 	// Switch to PDF Studio workspace
-	wsReq := httptest.NewRequest(http.MethodGet, "/workspace/pdf", nil)
+	wsReq := httptest.NewRequest(http.MethodGet, testOrigin+"/workspace/pdf", nil)
 	wsRec := httptest.NewRecorder()
 	srv.ServeHTTP(wsRec, wsReq)
 	if wsRec.Code != http.StatusOK {
@@ -399,7 +417,7 @@ func TestPDFWorkspaceExtractRationalizeAndProxy(t *testing.T) {
 		_, _ = fw.Write(payload)
 		_ = mw.Close()
 
-		req := httptest.NewRequest(http.MethodPost, "/pdf/extract", &buf)
+		req := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/extract", &buf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
 		req.AddCookie(csrfCookie)
@@ -422,7 +440,7 @@ func TestPDFWorkspaceExtractRationalizeAndProxy(t *testing.T) {
 	}
 
 	// Page image proxy returns PNG with nosniff
-	imgReq := httptest.NewRequest(http.MethodGet, "/pdf/11111111111111111111111111111111/page/1", nil)
+	imgReq := httptest.NewRequest(http.MethodGet, testOrigin+"/pdf/11111111111111111111111111111111/page/1", nil)
 	imgRec := httptest.NewRecorder()
 	srv.ServeHTTP(imgRec, imgReq)
 	if imgRec.Code != http.StatusOK {
@@ -444,7 +462,7 @@ func TestPDFWorkspaceExtractRationalizeAndProxy(t *testing.T) {
 		"field_description": {"Invoice ID"},
 		"multimodal":        {"true"},
 	}
-	ratReq := httptest.NewRequest(http.MethodPost, "/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(form.Encode()))
+	ratReq := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(form.Encode()))
 	ratReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	ratReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	ratReq.AddCookie(csrfCookie)
@@ -472,11 +490,11 @@ func TestProviderAPIKeyModalNeverEchoesSecretAndInjectsIntoRationalize(t *testin
 	}
 	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	initRec := httptest.NewRecorder()
-	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
 	csrfCookie := initRec.Result().Cookies()[0]
 
 	// Missing CSRF token fails closed
-	noCSRF := httptest.NewRequest(http.MethodPost, "/settings/keys/gemini", strings.NewReader("value=AIzaSySuperSecret5678"))
+	noCSRF := httptest.NewRequest(http.MethodPost, testOrigin+"/settings/keys/gemini", strings.NewReader("value=AIzaSySuperSecret5678"))
 	noCSRF.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	noCSRFRec := httptest.NewRecorder()
 	srv.ServeHTTP(noCSRFRec, noCSRF)
@@ -485,7 +503,7 @@ func TestProviderAPIKeyModalNeverEchoesSecretAndInjectsIntoRationalize(t *testin
 	}
 
 	// Save key with valid CSRF
-	saveReq := httptest.NewRequest(http.MethodPost, "/settings/keys/gemini", strings.NewReader("value=AIzaSySuperSecret5678"))
+	saveReq := httptest.NewRequest(http.MethodPost, testOrigin+"/settings/keys/gemini", strings.NewReader("value=AIzaSySuperSecret5678"))
 	saveReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	saveReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	saveReq.AddCookie(csrfCookie)
@@ -502,7 +520,7 @@ func TestProviderAPIKeyModalNeverEchoesSecretAndInjectsIntoRationalize(t *testin
 		t.Fatalf("expected masked last-4 hint in modal response, got: %s", saveBody)
 	}
 
-	// Rationalize without inline api_key automatically injects saved key from providers.env
+	// Rationalize without inline api_key automatically injects saved key from providers.json
 	form := url.Values{
 		"schema_name":    {"DocSpec"},
 		"prompt":         {"Extract fields"},
@@ -512,7 +530,7 @@ func TestProviderAPIKeyModalNeverEchoesSecretAndInjectsIntoRationalize(t *testin
 		"field_required": {"true"},
 		"field_is_key":   {"true"},
 	}
-	ratReq := httptest.NewRequest(http.MethodPost, "/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(form.Encode()))
+	ratReq := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(form.Encode()))
 	ratReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	ratReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	ratReq.AddCookie(csrfCookie)
@@ -526,7 +544,7 @@ func TestProviderAPIKeyModalNeverEchoesSecretAndInjectsIntoRationalize(t *testin
 	}
 
 	// Delete removes saved key
-	delReq := httptest.NewRequest(http.MethodDelete, "/settings/keys/gemini", nil)
+	delReq := httptest.NewRequest(http.MethodDelete, testOrigin+"/settings/keys/gemini", nil)
 	delReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	delReq.AddCookie(csrfCookie)
 	delRec := httptest.NewRecorder()
@@ -536,5 +554,363 @@ func TestProviderAPIKeyModalNeverEchoesSecretAndInjectsIntoRationalize(t *testin
 	}
 	if strings.Contains(delRec.Body.String(), "••••5678") {
 		t.Fatal("deleted key hint still appeared in modal response")
+	}
+}
+
+func TestDNSRebindingRejectedBeforeCSRF(t *testing.T) {
+	srv, csrfCookie := newTestServer()
+
+	// Rebound GET must be blocked 403 and must NOT issue a studio_csrf cookie.
+	getReq := httptest.NewRequest(http.MethodGet, "http://evil.com:3000/", nil)
+	getRec := httptest.NewRecorder()
+	srv.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Host: evil.com:3000, got %d", getRec.Code)
+	}
+	if len(getRec.Result().Cookies()) != 0 {
+		t.Fatalf("DNS-rebound request must not mint CSRF cookie: %+v", getRec.Result().Cookies())
+	}
+
+	// Rebound POST must be blocked 403 even with valid CSRF token and Sec-Fetch-Site: same-origin.
+	postReq := httptest.NewRequest(http.MethodPost, "http://evil.com:3000/query/run", strings.NewReader("sql=SELECT+1"))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	postReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	postReq.AddCookie(csrfCookie)
+	postRec := httptest.NewRecorder()
+	srv.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for rebound POST, got %d", postRec.Code)
+	}
+}
+
+func TestQueryStringSecretsRejectedAndBodyLimitsEnforced(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	fw := &fakeWorker{}
+	cfg := config.Config{
+		Host:           "127.0.0.1",
+		Port:           3000,
+		DataDir:        t.TempDir(),
+		SecretsDir:     t.TempDir(),
+		MaxUploadBytes: 10 * 1024 * 1024,
+		QueryTimeout:   5 * time.Second,
+		IngestTimeout:  10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	initRec := httptest.NewRecorder()
+	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+	csrfCookie := initRec.Result().Cookies()[0]
+
+	// 1. Key save with ?value= in URL query string -> 400
+	qKeyReq := httptest.NewRequest(http.MethodPost, testOrigin+"/settings/keys/gemini?value=AIzaSyLeakyKey1234", nil)
+	qKeyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	qKeyReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	qKeyReq.AddCookie(csrfCookie)
+	qKeyRec := httptest.NewRecorder()
+	srv.ServeHTTP(qKeyRec, qKeyReq)
+	if qKeyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for query-string value on /settings/keys, got %d", qKeyRec.Code)
+	}
+
+	// 2. Key save body exceeding 8 KiB -> 400
+	oversizedKey := "value=" + strings.Repeat("A", 9*1024)
+	bigKeyReq := httptest.NewRequest(http.MethodPost, testOrigin+"/settings/keys/gemini", strings.NewReader(oversizedKey))
+	bigKeyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	bigKeyReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	bigKeyReq.AddCookie(csrfCookie)
+	bigKeyRec := httptest.NewRecorder()
+	srv.ServeHTTP(bigKeyRec, bigKeyReq)
+	if bigKeyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >8KiB /settings/keys body, got %d", bigKeyRec.Code)
+	}
+
+	// 3. Rationalize with ?api_key= or ?secondary_api_key= in query string -> 400
+	baseForm := url.Values{
+		"schema_name":    {"DocSpec"},
+		"prompt":         {"Extract"},
+		"provider":       {"gemini"},
+		"field_name":     {"id"},
+		"field_type":     {"str"},
+		"field_required": {"true"},
+	}
+	for _, qp := range []string{"api_key=sk-leak", "secondary_api_key=sk-leak2", "password=pw", "value=v"} {
+		fw.rationalizeCalled = false
+		req := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/11111111111111111111111111111111/rationalize?"+qp, strings.NewReader(baseForm.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for query param %q on rationalize, got %d", qp, rec.Code)
+		}
+		if fw.rationalizeCalled {
+			t.Fatalf("worker must not be called when query secret %q is present", qp)
+		}
+	}
+
+	// 4. Rationalize body exceeding 1 MiB -> 400
+	bigRatBody := "prompt=" + strings.Repeat("x", (1<<20)+1024)
+	bigRatReq := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(bigRatBody))
+	bigRatReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	bigRatReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	bigRatReq.AddCookie(csrfCookie)
+	bigRatRec := httptest.NewRecorder()
+	srv.ServeHTTP(bigRatRec, bigRatReq)
+	if bigRatRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >1MiB rationalize body, got %d", bigRatRec.Code)
+	}
+
+	// 5. PDF extract with ?password= in query string -> 400
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fwPart, _ := mw.CreateFormFile("file", "locked.pdf")
+	_, _ = fwPart.Write([]byte("%PDF-1.4\n%%EOF\n"))
+	_ = mw.Close()
+	qPDFReq := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/extract?password=secret", &buf)
+	qPDFReq.Header.Set("Content-Type", mw.FormDataContentType())
+	qPDFReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	qPDFReq.AddCookie(csrfCookie)
+	qPDFRec := httptest.NewRecorder()
+	srv.ServeHTTP(qPDFRec, qPDFReq)
+	if qPDFRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ?password= in query string on /pdf/extract, got %d", qPDFRec.Code)
+	}
+
+	// 6. PDF extract with password in multipart body succeeds and forwards password.
+	var okBuf bytes.Buffer
+	okMW := multipart.NewWriter(&okBuf)
+	_ = okMW.WriteField("password", "multipart-secret")
+	okPart, _ := okMW.CreateFormFile("file", "locked.pdf")
+	_, _ = okPart.Write([]byte("%PDF-1.4\n%%EOF\n"))
+	_ = okMW.Close()
+	okPDFReq := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/extract", &okBuf)
+	okPDFReq.Header.Set("Content-Type", okMW.FormDataContentType())
+	okPDFReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	okPDFReq.AddCookie(csrfCookie)
+	okPDFRec := httptest.NewRecorder()
+	srv.ServeHTTP(okPDFRec, okPDFReq)
+	if okPDFRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for multipart password on /pdf/extract, got %d: %s", okPDFRec.Code, okPDFRec.Body.String())
+	}
+	if fw.lastPDFExtract.Password != "multipart-secret" {
+		t.Fatalf("expected multipart password forwarded to worker, got %q", fw.lastPDFExtract.Password)
+	}
+}
+
+func TestRationalizeValidatesInlineOllamaURLs(t *testing.T) {
+	fw := &fakeWorker{}
+	cfg := config.Config{
+		Host:           "127.0.0.1",
+		Port:           3000,
+		DataDir:        t.TempDir(),
+		SecretsDir:     t.TempDir(),
+		MaxUploadBytes: 10 * 1024 * 1024,
+		QueryTimeout:   5 * time.Second,
+		IngestTimeout:  10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	initRec := httptest.NewRecorder()
+	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+	csrfCookie := initRec.Result().Cookies()[0]
+
+	postRat := func(extra url.Values) *httptest.ResponseRecorder {
+		fw.rationalizeCalled = false
+		form := url.Values{
+			"schema_name":    {"DocSpec"},
+			"prompt":         {"Extract"},
+			"field_name":     {"id"},
+			"field_type":     {"str"},
+			"field_required": {"true"},
+		}
+		for k, v := range extra {
+			form[k] = v
+		}
+		req := httptest.NewRequest(http.MethodPost, testOrigin+"/pdf/11111111111111111111111111111111/rationalize", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Primary Ollama SSRF / query injection rejected 400 before calling worker.
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest",
+		"https://169.254.169.254",
+		"https://10.0.0.1",
+		"http://127.0.0.1:8001/health?",
+		"http://user:pass@127.0.0.1:11434",
+	} {
+		rec := postRat(url.Values{"provider": {"ollama"}, "base_url": {badURL}})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid primary Ollama URL %q, got %d", badURL, rec.Code)
+		}
+		if fw.rationalizeCalled {
+			t.Fatalf("worker must not be called for invalid primary Ollama URL %q", badURL)
+		}
+	}
+
+	// Secondary Ollama invalid URL rejected 400 before calling worker.
+	recSec := postRat(url.Values{
+		"provider":           {"gemini"},
+		"secondary_provider": {"ollama"},
+		"secondary_base_url": {"https://10.0.0.1"},
+	})
+	if recSec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid secondary Ollama URL, got %d", recSec.Code)
+	}
+	if fw.rationalizeCalled {
+		t.Fatal("worker must not be called for invalid secondary Ollama URL")
+	}
+
+	// Valid loopback Ollama URL is normalized and forwarded.
+	recOK := postRat(url.Values{"provider": {"ollama"}, "base_url": {"http://127.0.0.1:11434"}})
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid loopback Ollama URL, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+	if fw.lastRationalize.BaseURL != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("expected normalized Ollama URL, got %q", fw.lastRationalize.BaseURL)
+	}
+}
+
+func TestKeysModalDisplaysCollapsedPathAndNeverLeaksOSPathOnError(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	secretsDir := filepath.Join(fakeHome, ".config", "datagrunt-studio")
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		t.Fatalf("mkdir secretsDir: %v", err)
+	}
+	dataDir := t.TempDir()
+
+	fw := &fakeWorker{}
+	cfg := config.Config{
+		Host:           "127.0.0.1",
+		Port:           3000,
+		DataDir:        dataDir,
+		SecretsDir:     secretsDir,
+		MaxUploadBytes: 10 * 1024 * 1024,
+		QueryTimeout:   5 * time.Second,
+		IngestTimeout:  10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	initRec := httptest.NewRecorder()
+	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+	csrfCookie := initRec.Result().Cookies()[0]
+
+	// GET /settings/keys shows collapsed ~/.config/datagrunt-studio/providers.json, never raw fakeHome.
+	modalRec := httptest.NewRecorder()
+	srv.ServeHTTP(modalRec, httptest.NewRequest(http.MethodGet, testOrigin+"/settings/keys", nil))
+	if modalRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /settings/keys, got %d", modalRec.Code)
+	}
+	modalBody := modalRec.Body.String()
+	if strings.Contains(modalBody, fakeHome) {
+		t.Fatalf("raw server home path leaked in keys modal HTML: %s", fakeHome)
+	}
+	if !strings.Contains(modalBody, "~/.config/datagrunt-studio/providers.json") {
+		t.Fatalf("expected collapsed providers.json path in modal HTML, got: %s", modalBody)
+	}
+	if strings.Contains(modalBody, "providers.env") {
+		t.Fatalf("stale providers.env reference found in modal HTML")
+	}
+
+	// Make providers.json a symlink so Set() fails with a storage error; verify no raw OS path leaks.
+	symTarget := filepath.Join(t.TempDir(), "other.json")
+	if err := os.Symlink(symTarget, filepath.Join(secretsDir, "providers.json")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	saveReq := httptest.NewRequest(http.MethodPost, testOrigin+"/settings/keys/gemini", strings.NewReader("value=AIzaSySuperSecret5678"))
+	saveReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	saveReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	saveReq.AddCookie(csrfCookie)
+	saveRec := httptest.NewRecorder()
+	srv.ServeHTTP(saveRec, saveReq)
+	if saveRec.Code == http.StatusOK {
+		t.Fatalf("expected error saving key over symlink, got 200")
+	}
+	if strings.Contains(saveRec.Body.String(), fakeHome) || strings.Contains(saveRec.Header().Get("HX-Trigger"), fakeHome) {
+		t.Fatalf("raw OS path leaked on save error! body=%q trigger=%q", saveRec.Body.String(), saveRec.Header().Get("HX-Trigger"))
+	}
+}
+
+func TestHardeningHeadersHTMXConfigAutocompleteAndContentDisposition(t *testing.T) {
+	fw := &fakeWorker{
+		exportFilename:    "bad\"name\r\n.csv",
+		pdfExportFilename: "inv\"evil\n.md",
+	}
+	cfg := config.Config{
+		Host:            "127.0.0.1",
+		Port:            3000,
+		TrustHTTPSProxy: true,
+		DataDir:         t.TempDir(),
+		SecretsDir:      t.TempDir(),
+		MaxUploadBytes:  10 * 1024 * 1024,
+		QueryTimeout:    5 * time.Second,
+		IngestTimeout:   10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// TrustHTTPSProxy sets Secure cookie on X-Forwarded-Proto: https and page has hardened htmx-config.
+	homeReq := httptest.NewRequest(http.MethodGet, testOrigin+"/", nil)
+	homeReq.Header.Set("X-Forwarded-Proto", "https")
+	homeRec := httptest.NewRecorder()
+	srv.ServeHTTP(homeRec, homeReq)
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", homeRec.Code)
+	}
+	csrfCookie := homeRec.Result().Cookies()[0]
+	if !csrfCookie.Secure {
+		t.Fatal("expected Secure=true on studio_csrf when TrustHTTPSProxy=true and X-Forwarded-Proto=https")
+	}
+	homeBody := homeRec.Body.String()
+	if !strings.Contains(homeBody, `"allowScriptTags":false,"historyCacheSize":0`) {
+		t.Fatalf("expected hardened htmx-config meta tag in layout HTML")
+	}
+
+	// PDF Rationalize tab uses autocomplete="new-password" on inline API key inputs.
+	ratTabRec := httptest.NewRecorder()
+	srv.ServeHTTP(ratTabRec, httptest.NewRequest(http.MethodGet, testOrigin+"/pdf/11111111111111111111111111111111/select?tab=rationalize", nil))
+	if ratTabRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from rationalize tab, got %d", ratTabRec.Code)
+	}
+	ratTabBody := ratTabRec.Body.String()
+	if strings.Contains(ratTabBody, `autocomplete="off"`) {
+		t.Fatalf("expected autocomplete=\"new-password\" instead of autocomplete=\"off\" in rationalize tab")
+	}
+	if strings.Count(ratTabBody, `autocomplete="new-password"`) < 2 {
+		t.Fatalf("expected at least two autocomplete=\"new-password\" inputs in rationalize tab")
+	}
+
+	// Export Content-Disposition strips quotes/control chars and formats via mime.FormatMediaType.
+	expForm := url.Values{
+		"csrf_token": {csrfCookie.Value},
+		"sql":        {"SELECT 1"},
+		"format":     {"csv"},
+		"filename":   {"sales"},
+	}
+	expReq := httptest.NewRequest(http.MethodPost, testOrigin+"/export", strings.NewReader(expForm.Encode()))
+	expReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	expReq.AddCookie(csrfCookie)
+	expRec := httptest.NewRecorder()
+	srv.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /export, got %d", expRec.Code)
+	}
+	cd := expRec.Header().Get("Content-Disposition")
+	if strings.ContainsAny(cd, "\r\n") || !strings.Contains(cd, "badname.csv") {
+		t.Fatalf("unexpected Content-Disposition on /export: %q", cd)
+	}
+
+	// PDF export Content-Disposition also uses safe mime formatting.
+	pdfExpRec := httptest.NewRecorder()
+	srv.ServeHTTP(pdfExpRec, httptest.NewRequest(http.MethodGet, testOrigin+"/pdf/11111111111111111111111111111111/export?format=markdown", nil))
+	if pdfExpRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /pdf/{id}/export, got %d", pdfExpRec.Code)
+	}
+	pdfCD := pdfExpRec.Header().Get("Content-Disposition")
+	if strings.ContainsAny(pdfCD, "\r\n") || !strings.Contains(pdfCD, "invevil.md") {
+		t.Fatalf("unexpected Content-Disposition on /pdf/{id}/export: %q", pdfCD)
 	}
 }

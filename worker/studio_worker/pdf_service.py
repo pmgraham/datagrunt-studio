@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 import json
 import keyword
 import logging
@@ -524,18 +525,54 @@ def build_dynamic_schema(schema_name: str, fields: list[SchemaFieldSpec]) -> typ
     return create_model(clean_class_name, **model_fields)  # type: ignore[call-overload]
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def _normalize_ollama_url(raw: str | None) -> str:
     url = (raw or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434/v1").strip()
     if not url:
         url = "http://127.0.0.1:11434/v1"
-    if not url.startswith(("http://", "https://")):
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        raise ValueError("Invalid Ollama base URL.")
+    if "://" not in url:
         url = f"http://{url}"
     parsed = urlparse(url)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid Ollama base URL port.") from exc
     host = (parsed.hostname or "").lower()
-    if parsed.scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"}:
-        raise ValueError("Ollama base URL over plain HTTP must target localhost/127.0.0.1; use HTTPS for remote hosts.")
     if parsed.scheme not in {"http", "https"} or not host:
         raise ValueError("Invalid Ollama base URL.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Ollama base URL must not include userinfo credentials.")
+    if parsed.query or "?" in url or parsed.fragment or "#" in url or parsed.params:
+        raise ValueError("Ollama base URL must not include query parameters or fragments.")
+    if parsed.scheme == "http":
+        if host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                "Ollama base URL over plain HTTP must target localhost/127.0.0.1; use HTTPS for remote hosts."
+            )
+    else:
+        if "%" in host:
+            raise ValueError("Ollama HTTPS URL cannot target a scoped IPv6 address.")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if (
+                not ip.is_global
+                or ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
+                raise ValueError("Ollama HTTPS URL cannot target private, loopback, or link-local IP addresses.")
     clean = url.rstrip("/")
     if not clean.endswith("/v1"):
         clean = f"{clean}/v1"

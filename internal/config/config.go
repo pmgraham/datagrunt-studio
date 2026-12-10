@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,7 +27,9 @@ type Config struct {
 	Host             string
 	Port             int
 	AllowNonLoopback bool
+	TrustHTTPSProxy  bool
 	DataDir          string
+	SecretsDir       string
 	WorkerDir        string
 	WorkerURL        string
 	WorkerToken      string
@@ -65,31 +68,96 @@ func DefaultDataDir() (string, error) {
 	return filepath.Join(home, ".local", "share", "datagrunt-studio"), nil
 }
 
+// DefaultConfigDir returns a per-user private XDG config directory for credentials.
+func DefaultConfigDir() (string, error) {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, "datagrunt-studio"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".config", "datagrunt-studio"), nil
+}
+
+// CollapseHome replaces a leading user home directory prefix with "~" for safe UI display.
+func CollapseHome(path string) string {
+	if path == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return cleaned
+	}
+	home = filepath.Clean(home)
+	if cleaned == home {
+		return "~"
+	}
+	prefix := home + string(os.PathSeparator)
+	if strings.HasPrefix(cleaned, prefix) {
+		return "~" + cleaned[len(home):]
+	}
+	return cleaned
+}
+
 // EnsurePrivateDir creates dir with 0700 permissions and rejects symlinks.
 func EnsurePrivateDir(dir string) error {
 	if info, err := os.Lstat(dir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlinked data directory %q", dir)
+			return fmt.Errorf("refusing symlinked directory %q", dir)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("data directory path %q is not a directory", dir)
+			return fmt.Errorf("directory path %q is not a directory", dir)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create data directory: %w", err)
+		return fmt.Errorf("create directory: %w", err)
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlinked data directory %q", dir)
+		return fmt.Errorf("refusing symlinked directory %q", dir)
 	}
 	_ = os.Chmod(dir, 0o700)
 	return nil
+}
+
+func validateWorkerURL(raw string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(val)
+	if err != nil || parsed.Host == "" {
+		return "", errors.New("invalid STUDIO_WORKER_URL")
+	}
+	if parsed.User != nil {
+		return "", errors.New("STUDIO_WORKER_URL must not include userinfo")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery {
+		return "", errors.New("STUDIO_WORKER_URL must not include a query string")
+	}
+	if parsed.Fragment != "" || strings.Contains(val, "#") {
+		return "", errors.New("STUDIO_WORKER_URL must not include a fragment")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("STUDIO_WORKER_URL must use http or https")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", errors.New("STUDIO_WORKER_URL missing host")
+	}
+	if scheme == "http" && host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return "", errors.New("STUDIO_WORKER_URL over plain HTTP must target 127.0.0.1, localhost, or ::1; use HTTPS for remote hosts")
+	}
+	return strings.TrimRight(val, "/"), nil
 }
 
 // Load reads and validates configuration from environment variables.
@@ -106,6 +174,7 @@ func Load() (Config, error) {
 			host,
 		)
 	}
+	trustHTTPSProxy := envBool("STUDIO_TRUST_HTTPS_PROXY", false)
 
 	dataDir := os.Getenv("STUDIO_DATA_DIR")
 	if dataDir == "" {
@@ -119,6 +188,26 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("resolve data dir: %w", err)
 	}
 	if err := EnsurePrivateDir(dataDir); err != nil {
+		return Config{}, err
+	}
+
+	secretsDir := os.Getenv("STUDIO_SECRETS_DIR")
+	if secretsDir == "" {
+		secretsDir, err = DefaultConfigDir()
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	secretsDir, err = filepath.Abs(secretsDir)
+	if err != nil {
+		return Config{}, fmt.Errorf("resolve secrets dir: %w", err)
+	}
+	if err := EnsurePrivateDir(secretsDir); err != nil {
+		return Config{}, err
+	}
+
+	workerURL, err := validateWorkerURL(os.Getenv("STUDIO_WORKER_URL"))
+	if err != nil {
 		return Config{}, err
 	}
 
@@ -144,9 +233,11 @@ func Load() (Config, error) {
 		Host:             host,
 		Port:             port,
 		AllowNonLoopback: allowNonLoopback,
+		TrustHTTPSProxy:  trustHTTPSProxy,
 		DataDir:          dataDir,
+		SecretsDir:       secretsDir,
 		WorkerDir:        workerDir,
-		WorkerURL:        strings.TrimRight(os.Getenv("STUDIO_WORKER_URL"), "/"),
+		WorkerURL:        workerURL,
 		WorkerToken:      os.Getenv("STUDIO_WORKER_TOKEN"),
 		SeedDir:          seedDir,
 		MaxUploadBytes:   int64(maxUploadMB) * 1024 * 1024,

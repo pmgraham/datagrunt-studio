@@ -98,7 +98,7 @@ templ PDFRail(docs []worker.PDFDocumentListItem, activeID string, oob bool) {
 					<input
 						type="password"
 						name="password"
-						autocomplete="off"
+						autocomplete="new-password"
 						placeholder="PDF password (never saved)"
 						class="mt-1.5 w-full rounded-md border border-subtle bg-canvas px-2 py-1 text-xs text-ink focus:outline-none focus:border-emerald-500 select-text"
 					/>
@@ -1137,7 +1137,7 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 						id="rat-api-key"
 						name="api_key"
 						type="password"
-						autocomplete="off"
+						autocomplete="new-password"
 						placeholder="Uses server env if blank"
 						class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink focus:outline-none focus:border-emerald-500"
 					/>
@@ -1191,7 +1191,7 @@ templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 							id="rat-key-2"
 							name="secondary_api_key"
 							type="password"
-							autocomplete="off"
+							autocomplete="new-password"
 							placeholder="Uses server env if blank"
 							class="w-full rounded-md border border-subtle bg-canvas px-2.5 py-1.5 text-xs font-mono-code text-ink"
 						/>

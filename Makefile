@@ -71,9 +71,12 @@ container-build: check-cli
 	container build -t $(IMAGE) .
 
 up: container-build
-	@mkdir -p $(DATA_DIR) && chmod 0700 $(DATA_DIR)
+	@mkdir -p $(DATA_DIR)/secrets && chmod 0700 $(DATA_DIR) $(DATA_DIR)/secrets
 	container run --detach --name $(NAME) \
 	  --publish 127.0.0.1:3000:3000 \
+	  -e STUDIO_HOST=0.0.0.0 \
+	  -e STUDIO_ALLOW_NON_LOOPBACK=1 \
+	  -e STUDIO_SECRETS_DIR=/data/secrets \
 	  --volume $(DATA_DIR):/data \
 	  $(IMAGE)
 	@echo "Datagrunt Studio: http://127.0.0.1:3000"

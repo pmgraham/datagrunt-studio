@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -10,10 +11,12 @@ import (
 	"github.com/pmgraham/datagrunt-studio/internal/ui"
 )
 
+const maxKeyFormBytes = 8 << 10
+
 func (s *Server) keysModalVM(errMsg string) ui.KeysModalVM {
 	return ui.KeysModalVM{
 		Statuses:     s.secrets.Statuses(),
-		FilePath:     s.secrets.FilePath(),
+		FilePath:     s.secrets.DisplayPath(),
 		ErrorMessage: errMsg,
 		TestResults:  map[string]secrets.TestResult{},
 	}
@@ -30,19 +33,39 @@ func (s *Server) handleSaveProviderKey(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusBadRequest, ui.KeysDialogBody(s.keysModalVM("Unsupported provider.")))
 		return
 	}
+	if hasQuerySecretParam(r) {
+		msg := "Secrets must be sent in the request body, not the URL query string."
+		s.setToastTrigger(w, msg, "error", nil)
+		s.render(w, r, http.StatusBadRequest, ui.KeysDialogBody(s.keysModalVM(msg)))
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxKeyFormBytes)
 	if err := r.ParseForm(); err != nil {
-		s.render(w, r, http.StatusBadRequest, ui.KeysDialogBody(s.keysModalVM("Invalid form submission.")))
+		msg := "Invalid form submission."
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			msg = "Request body exceeds maximum allowed size."
+		}
+		s.render(w, r, http.StatusBadRequest, ui.KeysDialogBody(s.keysModalVM(msg)))
 		return
 	}
 
-	// Never log r.FormValue("value")!
-	if err := s.secrets.Set(spec.ID, r.FormValue("value")); err != nil {
+	// Never log r.PostFormValue("value")!
+	rawVal := r.PostFormValue("value")
+	if _, err := secrets.ValidateValue(spec.ID, rawVal); err != nil {
 		s.setToastTrigger(w, err.Error(), "error", nil)
 		s.render(w, r, http.StatusBadRequest, ui.KeysDialogBody(s.keysModalVM(err.Error())))
 		return
 	}
+	if err := s.secrets.Set(spec.ID, rawVal); err != nil {
+		s.logger.Warn("save provider credential failed", "provider", spec.ID, "err", err)
+		msg := "Could not save credential to private 0600 credentials file."
+		s.setToastTrigger(w, msg, "error", nil)
+		s.render(w, r, http.StatusInternalServerError, ui.KeysDialogBody(s.keysModalVM(msg)))
+		return
+	}
 
-	s.setToastTrigger(w, fmt.Sprintf("Saved %s to private 0600 providers.env", spec.EnvVar), "info", nil)
+	s.setToastTrigger(w, fmt.Sprintf("Saved %s to private 0600 credentials file (providers.json)", spec.EnvVar), "info", nil)
 	s.render(w, r, http.StatusOK,
 		ui.KeysDialogBody(s.keysModalVM("")),
 		ui.APIKeysHeaderButton(s.secrets.ConfiguredSecretCount(), true),

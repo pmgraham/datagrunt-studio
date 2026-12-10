@@ -337,7 +337,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		ct = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, security.SanitizeFilename(stream.Filename)))
+	w.Header().Set("Content-Disposition", contentDispositionAttachment(stream.Filename))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, stream.Body)

@@ -1,6 +1,7 @@
 package security_test
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -136,5 +137,138 @@ func TestValidateUploadRejectsBadExtensionsAndMagicBytes(t *testing.T) {
 	}
 	if got := security.SanitizeFilename(`..\..\etc\passwd`); got != "passwd" {
 		t.Fatalf("traversal not stripped: %q", got)
+	}
+	if got := security.SanitizeFilename("report\"evil'\r\n\x00.csv"); got != "reportevil.csv" {
+		t.Fatalf("quotes/control chars not stripped: %q", got)
+	}
+	for _, bad := range []string{"", "\"\"", "\r\n\t", "\"..\"", ".\x00."} {
+		if got := security.SanitizeFilename(bad); got != "upload.csv" {
+			t.Fatalf("expected fallback upload.csv for %q, got %q", bad, got)
+		}
+	}
+}
+
+func TestHostValidationMiddlewareBlocksDNSRebinding(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	h := security.HostValidationMiddleware(3000, false)(okHandler)
+
+	allowed := []string{
+		"127.0.0.1:3000",
+		"localhost:3000",
+		"LOCALHOST:3000",
+		"[::1]:3000",
+		"127.0.0.1",
+		"localhost",
+		"[::1]",
+	}
+	for _, host := range allowed {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for allowed host %q, got %d", host, rec.Code)
+		}
+	}
+
+	blocked := []string{
+		"evil.com:3000",
+		"evil.com",
+		"localhost.evil.com:3000",
+		"127.0.0.1:9999",
+		"[::1]:9999",
+		"127.0.0.2:3000",
+		"127.0.0.1:abc",
+		"127.0.0.1:03000",
+		"::1",
+		"",
+		"user@localhost:3000",
+		"localhost:3000/foo",
+	}
+	for _, host := range blocked {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for blocked host %q, got %d", host, rec.Code)
+		}
+	}
+
+	// Ephemeral port (port == 0) allows any valid loopback port.
+	hAnyPort := security.HostValidationMiddleware(0, false)(okHandler)
+	for _, host := range []string{"127.0.0.1:54321", "localhost:8080", "[::1]:9000", "localhost"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		hAnyPort.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for ephemeral-port host %q, got %d", host, rec.Code)
+		}
+	}
+	for _, host := range []string{"evil.com:54321", "127.0.0.1:0", "127.0.0.1:70000"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		hAnyPort.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for invalid ephemeral-port host %q, got %d", host, rec.Code)
+		}
+	}
+
+	// Non-loopback opt-in allows arbitrary hostnames.
+	hAllowAll := security.HostValidationMiddleware(3000, true)(okHandler)
+	req := httptest.NewRequest(http.MethodGet, "http://studio.internal.example:3000/", nil)
+	rec := httptest.NewRecorder()
+	hAllowAll.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when allowNonLoopback=true, got %d", rec.Code)
+	}
+}
+
+func TestCSRFMiddlewareWithOptionsTrustHTTPSProxy(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Untrusted proxy header does not set Secure.
+	hUntrusted := security.CSRFMiddlewareWithOptions(false)(okHandler)
+	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/", nil)
+	req1.Header.Set("X-Forwarded-Proto", "https")
+	rec1 := httptest.NewRecorder()
+	hUntrusted.ServeHTTP(rec1, req1)
+	if rec1.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure=false when trustHTTPSProxy=false")
+	}
+
+	// Trusted proxy header sets Secure=true (case-insensitive).
+	hTrusted := security.CSRFMiddlewareWithOptions(true)(okHandler)
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/", nil)
+	req2.Header.Set("X-Forwarded-Proto", "HTTPS")
+	rec2 := httptest.NewRecorder()
+	hTrusted.ServeHTTP(rec2, req2)
+	if !rec2.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure=true when trustHTTPSProxy=true and X-Forwarded-Proto=HTTPS")
+	}
+
+	// Trusted proxy with http header keeps Secure=false.
+	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/", nil)
+	req3.Header.Set("X-Forwarded-Proto", "http")
+	rec3 := httptest.NewRecorder()
+	hTrusted.ServeHTTP(rec3, req3)
+	if rec3.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure=false when X-Forwarded-Proto=http")
+	}
+
+	// Direct TLS sets Secure=true even when trustHTTPSProxy=false.
+	req4 := httptest.NewRequest(http.MethodGet, "https://127.0.0.1:3000/", nil)
+	req4.TLS = &tls.ConnectionState{}
+	rec4 := httptest.NewRecorder()
+	hUntrusted.ServeHTTP(rec4, req4)
+	if !rec4.Result().Cookies()[0].Secure {
+		t.Fatal("expected Secure=true when r.TLS != nil")
 	}
 }

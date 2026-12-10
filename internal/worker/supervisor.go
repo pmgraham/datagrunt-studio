@@ -79,13 +79,7 @@ func (s *Supervisor) Start(ctx context.Context) (*HTTPClient, error) {
 		return nil, fmt.Errorf("create worker stdin pipe: %w", err)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = append(
-		os.Environ(),
-		"STUDIO_DATA_DIR="+s.cfg.DataDir,
-		"STUDIO_SEED_DIR="+s.cfg.SeedDir,
-		"STUDIO_WORKER_TOKEN="+token,
-		fmt.Sprintf("STUDIO_MAX_UPLOAD_MB=%d", max(1, s.cfg.MaxUploadBytes/(1024*1024))),
-	)
+	cmd.Env = BuildWorkerEnv(os.Environ(), s.cfg, token)
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start python worker (%s): %w", bin, err)
@@ -127,6 +121,45 @@ func (s *Supervisor) Start(ctx context.Context) (*HTTPClient, error) {
 	s.mu.Unlock()
 	s.logger.Info("managed python worker ready", "url", baseURL)
 	return client, nil
+}
+
+// BuildWorkerEnv filters hostEnv through a strict allowlist so host secrets
+// (such as GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, or cloud tokens)
+// are never inherited by the Python worker or its native PDF/OCR subprocesses.
+func BuildWorkerEnv(hostEnv []string, cfg config.Config, token string) []string {
+	env := make([]string, 0, 24)
+	seen := make(map[string]struct{}, 24)
+	for _, entry := range hostEnv {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || !isAllowedWorkerEnvKey(key) {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		env = append(env, entry)
+	}
+	env = append(env,
+		"STUDIO_DATA_DIR="+cfg.DataDir,
+		"STUDIO_SEED_DIR="+cfg.SeedDir,
+		"STUDIO_WORKER_TOKEN="+token,
+		fmt.Sprintf("STUDIO_MAX_UPLOAD_MB=%d", max(1, cfg.MaxUploadBytes/(1024*1024))),
+	)
+	return env
+}
+
+func isAllowedWorkerEnvKey(key string) bool {
+	switch key {
+	case "PATH", "HOME", "USER", "LANG", "TMPDIR",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "no_proxy",
+		"VIRTUAL_ENV", "SSL_CERT_FILE", "SSL_CERT_DIR":
+		return true
+	}
+	return strings.HasPrefix(key, "LC_") ||
+		strings.HasPrefix(key, "XDG_") ||
+		strings.HasPrefix(key, "UV_")
 }
 
 // resolveCommand chooses the local venv Python directly when present (fastest startup)

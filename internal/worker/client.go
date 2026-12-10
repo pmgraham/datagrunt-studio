@@ -67,6 +67,9 @@ func NewHTTPClient(baseURL, token string) *HTTPClient {
 		token:   token,
 		http: &http.Client{
 			Timeout: 0, // Per-request deadlines are governed by ctx.
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				MaxIdleConns:        16,
 				MaxIdleConnsPerHost: 16,
@@ -102,7 +105,7 @@ func (c *HTTPClient) doJSON(ctx context.Context, method, path string, body any, 
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return decodeAPIError(resp)
 	}
 	if out != nil {
@@ -115,11 +118,23 @@ func (c *HTTPClient) doJSON(ctx context.Context, method, path string, body any, 
 
 func decodeAPIError(resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	var parsed struct {
-		Detail string `json:"detail"`
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return &APIError{StatusCode: resp.StatusCode, Detail: fmt.Sprintf("worker returned unexpected redirect (HTTP %d)", resp.StatusCode)}
 	}
-	if err := json.Unmarshal(raw, &parsed); err == nil && parsed.Detail != "" {
-		return &APIError{StatusCode: resp.StatusCode, Detail: parsed.Detail}
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		return &APIError{StatusCode: resp.StatusCode, Detail: "Invalid request parameters."}
+	}
+	var envelope struct {
+		Detail json.RawMessage `json:"detail"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && len(envelope.Detail) > 0 {
+		var detailStr string
+		if err := json.Unmarshal(envelope.Detail, &detailStr); err == nil {
+			if detailStr = strings.TrimSpace(detailStr); detailStr != "" {
+				return &APIError{StatusCode: resp.StatusCode, Detail: detailStr}
+			}
+		}
+		return &APIError{StatusCode: resp.StatusCode, Detail: "Invalid request parameters."}
 	}
 	msg := strings.TrimSpace(string(raw))
 	if msg == "" {
@@ -180,7 +195,7 @@ func (c *HTTPClient) StageFiles(ctx context.Context, files []UploadPart) ([]Stag
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return nil, decodeAPIError(resp)
 	}
 	var out struct {
@@ -259,7 +274,7 @@ func (c *HTTPClient) Export(ctx context.Context, req ExportRequest) (*ExportStre
 	if err != nil {
 		return nil, fmt.Errorf("export request: %w", err)
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		return nil, decodeAPIError(resp)
 	}
@@ -351,7 +366,7 @@ func (c *HTTPClient) ExtractPDF(ctx context.Context, file UploadPart, opts PDFEx
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return PDFExtractResponse{}, decodeAPIError(resp)
 	}
 	var out PDFExtractResponse
@@ -386,7 +401,7 @@ func (c *HTTPClient) streamGet(ctx context.Context, path, defaultFilename string
 	if err != nil {
 		return nil, fmt.Errorf("worker stream %s: %w", path, err)
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		return nil, decodeAPIError(resp)
 	}

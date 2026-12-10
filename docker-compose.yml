@@ -2,10 +2,18 @@ services:
   studio:
     build: .
     restart: unless-stopped
+    # Runtime writes DuckDB session files, temp uploads, and secrets under /data.
+    read_only: false
     ports:
       # Loopback only: Datagrunt Studio is a single-user local workbench.
       # The managed Python worker stays internal on container loopback.
       - "127.0.0.1:3000:3000"
+    environment:
+      # Non-loopback bind inside the container network namespace is ONLY enabled
+      # alongside the strict 127.0.0.1:3000:3000 host loopback port publish above.
+      - STUDIO_HOST=0.0.0.0
+      - STUDIO_ALLOW_NON_LOOPBACK=1
+      - STUDIO_SECRETS_DIR=/data/secrets
     volumes:
       - studio-data:/data
 

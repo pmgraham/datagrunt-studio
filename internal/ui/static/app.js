@@ -30,6 +30,17 @@
     }
   });
 
+  // Clear inline API key inputs after rationalization requests so secrets do not linger in the DOM.
+  document.addEventListener("htmx:afterRequest", (evt) => {
+    const elt = evt.detail && evt.detail.elt;
+    if (elt && elt.id === "pdf-rationalize-form") {
+      const primaryKey = document.getElementById("rat-api-key");
+      if (primaryKey) primaryKey.value = "";
+      const secondaryKey = document.getElementById("rat-key-2");
+      if (secondaryKey) secondaryKey.value = "";
+    }
+  });
+
   // Two-state dark-mode toggle following modern-web-guidance (dark-mode-toggle).
   function applyScheme(value) {
     if (colorMeta) {

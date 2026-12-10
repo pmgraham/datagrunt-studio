@@ -31,6 +31,53 @@ configure_git_auth() {
   export GIT_CONFIG_VALUE_0="$auth_header"
 }
 
+verify_site_changes_confined() {
+  local base_head="${1:-}"
+  local current_head=""
+  if [[ -n "$base_head" ]]; then
+    current_head="$(git -C "$SITE_DIR" rev-parse HEAD)"
+    if [[ "$current_head" != "$base_head" ]]; then
+      echo "error: refusing to push — HEAD in $SITE_DIR changed unexpectedly (${base_head} -> ${current_head})" >&2
+      exit 1
+    fi
+  fi
+
+  local entry="" xy="" path="" orig_path=""
+  local violations=0
+  local status_fd status_pid
+  exec {status_fd}< <(git -C "$SITE_DIR" status --porcelain -uall -z)
+  status_pid=$!
+
+  while IFS= read -r -d '' entry <&"$status_fd"; do
+    xy="${entry:0:2}"
+    path="${entry:3}"
+    if [[ "$path" != content/* || "$path" == *".."* ]]; then
+      echo "error: refusing to push — unexpected site change outside content/: ${xy} ${path}" >&2
+      violations=1
+    elif [[ -L "${SITE_DIR}/${path}" ]]; then
+      echo "error: refusing to push — symlink not allowed in generated site changes: ${path}" >&2
+      violations=1
+    fi
+    if [[ "$xy" == *R* || "$xy" == *C* ]]; then
+      if ! IFS= read -r -d '' orig_path <&"$status_fd"; then
+        echo "error: refusing to push — malformed rename/copy entry in git status for ${path}" >&2
+        violations=1
+      elif [[ "$orig_path" != content/* || "$orig_path" == *".."* ]]; then
+        echo "error: refusing to push — unexpected rename/copy source outside content/: ${orig_path}" >&2
+        violations=1
+      fi
+    fi
+  done
+
+  exec {status_fd}<&-
+  wait "$status_pid"
+
+  if (( violations != 0 )); then
+    echo "error: aborting publish because files outside content/ were modified in ${SITE_DIR}" >&2
+    exit 1
+  fi
+}
+
 commit_and_push_site() {
   git -C "$SITE_DIR" add content/
   if ! git -C "$SITE_DIR" diff-index --quiet HEAD; then
@@ -56,10 +103,14 @@ main() {
   if post_exists; then
     echo "[publish] Release post for ${SHORT_SHA} already exists; skipping generation."
   else
+    local site_base_head=""
+    site_base_head="$(git -C "$SITE_DIR" rev-parse HEAD)"
     uv pip install google-antigravity==0.1.24 python-dotenv==1.2.4
-    python "${REPO_DIR}/scripts/antigravity_workflow.py" \
+    env -u SITE_TOKEN -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
+      python "${REPO_DIR}/scripts/antigravity_workflow.py" \
       --pre-merge-commit "$BASE_REF" \
       --short-sha "$SHORT_SHA"
+    verify_site_changes_confined "$site_base_head"
     configure_git_auth
     commit_and_push_site
   fi
@@ -70,4 +121,6 @@ main() {
     --short-sha "$SHORT_SHA"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

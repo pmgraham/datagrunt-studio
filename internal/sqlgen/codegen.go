@@ -42,7 +42,7 @@ func BuildPythonSnippet(datasets []DatasetRef, sql string) string {
 			fmt.Fprintf(&b, "_df = CSVReader(%q, engine=\"polars\").to_dataframe()\n", ds.Name)
 		}
 		fmt.Fprintf(&b, "con.register(\"_tmp\", _df)\n")
-		fmt.Fprintf(&b, "con.execute(\"CREATE OR REPLACE TABLE %s AS SELECT * FROM _tmp\")\n", QuoteIdent(table))
+		fmt.Fprintf(&b, "con.execute(%q)\n", fmt.Sprintf("CREATE OR REPLACE TABLE %s AS SELECT * FROM _tmp", QuoteIdent(table)))
 	}
 
 	b.WriteString("\nsql = \"\"\"\n")
@@ -50,9 +50,15 @@ func BuildPythonSnippet(datasets []DatasetRef, sql string) string {
 	if trimmed == "" {
 		trimmed = "SELECT 1"
 	}
-	b.WriteString(trimmed)
+	b.WriteString(escapePythonTripleQuoted(trimmed))
 	b.WriteString("\n\"\"\"\n\n")
 	b.WriteString("result = con.sql(sql).pl()\n")
 	b.WriteString("print(result)\n")
 	return b.String()
+}
+
+func escapePythonTripleQuoted(s string) string {
+	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"""`, `\"\"\"`)
+	return escaped
 }

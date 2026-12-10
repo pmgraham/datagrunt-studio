@@ -121,7 +121,7 @@ func KeysDialogBody(vm KeysModalVM) templ.Component {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "<div class=\"px-3 py-2 rounded-lg border border-subtle bg-elevated/50 text-[11px] text-ink-secondary space-y-1\"><div>Keys are stored outside Git in a private <span class=\"font-mono-code text-ink\">chmod 0600</span> file and never returned to the browser or saved in <span class=\"font-mono-code\">localStorage</span>.</div><div class=\"font-mono-code text-[10px] text-ink-muted truncate\" title=\"")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "<div class=\"px-3 py-2 rounded-lg border border-subtle bg-elevated/50 text-[11px] text-ink-secondary space-y-1\"><div>Keys are stored outside Git in a private <span class=\"font-mono-code text-ink\">0600</span> credentials file (<span class=\"font-mono-code text-ink\">providers.json</span>) and never returned to the browser or saved in <span class=\"font-mono-code\">localStorage</span>.</div><div class=\"font-mono-code text-[10px] text-ink-muted truncate\" title=\"")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
