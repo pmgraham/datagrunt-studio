@@ -202,3 +202,57 @@ def test_query_materialize_page_cast_schema_and_export(client: TestClient) -> No
     reset = client.post("/session/reset", headers=_headers())
     assert reset.status_code == 200
     assert len(reset.json()["datasets"]) >= 3
+
+
+def test_normalize_columns_checked_vs_unchecked_stage_preview_and_confirm(client: TestClient) -> None:
+    raw_csv = b"First Name,Total Amount ($),Order-ID\nAlice,100,1\n"
+
+    # Stage twice: once to import with normalize_columns=True, once with normalize_columns=False.
+    stage = client.post(
+        "/datasets/stage",
+        headers=_headers(),
+        files=[
+            ("files", ("norm_sales.csv", raw_csv, "text/csv")),
+            ("files", ("orig_sales.csv", raw_csv, "text/csv")),
+        ],
+    )
+    assert stage.status_code == 200
+    entries = stage.json()["files"]
+    assert len(entries) == 2
+    assert entries[0]["columns"] == ["First Name", "Total Amount ($)", "Order-ID"]
+    assert entries[0]["columns_normalized"] == ["first_name", "total_amount", "order_id"]
+
+    reprev = client.post(
+        f"/datasets/staged/{entries[0]['staged_id']}/preview",
+        headers=_headers(),
+        json={"skip_rows": 0, "has_header": True},
+    )
+    assert reprev.status_code == 200
+    assert reprev.json()["columns"] == ["First Name", "Total Amount ($)", "Order-ID"]
+    assert reprev.json()["columns_normalized"] == ["first_name", "total_amount", "order_id"]
+
+    confirm = client.post(
+        "/datasets/confirm",
+        headers=_headers(),
+        json={
+            "items": [
+                {
+                    "staged_id": entries[0]["staged_id"],
+                    "filename": "norm_sales.csv",
+                    "normalize_columns": True,
+                    "force_text": True,
+                },
+                {
+                    "staged_id": entries[1]["staged_id"],
+                    "filename": "orig_sales.csv",
+                    "normalize_columns": False,
+                    "force_text": True,
+                },
+            ]
+        },
+    )
+    assert confirm.status_code == 200
+    by_id = {d["id"]: d for d in confirm.json()["datasets"]}
+    norm_id, orig_id = confirm.json()["imported_ids"]
+    assert [c["name"] for c in by_id[norm_id]["columns"]] == ["first_name", "total_amount", "order_id"]
+    assert [c["name"] for c in by_id[orig_id]["columns"]] == ["First Name", "Total Amount ($)", "Order-ID"]

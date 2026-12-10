@@ -104,7 +104,18 @@ templ ImportStagedPreview(files []worker.StagedFile) {
 							</label>
 						}
 						<label class="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
-							<input type="checkbox" name={ fmt.Sprintf("normalize_%d", i) } value="true" checked/>
+							<input
+								type="checkbox"
+								name={ fmt.Sprintf("normalize_%d", i) }
+								value="true"
+								checked
+								hx-post={ "/datasets/staged/" + f.StagedID + "/preview" }
+								hx-trigger="change"
+								hx-vals={ fmt.Sprintf(`{"idx": %d}`, i) }
+								hx-include="closest div.rounded-lg"
+								hx-target={ fmt.Sprintf("#staged-table-%d", i) }
+								hx-swap="innerHTML"
+							/>
 							Normalize columns
 						</label>
 						<label class="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer">
@@ -132,7 +143,7 @@ templ ImportStagedPreview(files []worker.StagedFile) {
 				}
 
 				<div id={ fmt.Sprintf("staged-table-%d", i) } class="max-h-52 overflow-auto studio-scroll">
-					@StagedPreviewTable(f.Columns, f.Rows)
+					@StagedPreviewTable(SelectPreviewColumns(f.Columns, f.ColumnsNormalized, true), f.Rows)
 				</div>
 			</div>
 		}

@@ -26,12 +26,15 @@ import (
 const testOrigin = "http://127.0.0.1:3000"
 
 type fakeWorker struct {
-	datasets          []worker.Dataset
-	lastRationalize   worker.RationalizeRequest
-	rationalizeCalled bool
-	lastPDFExtract    worker.PDFExtractOptions
-	exportFilename    string
-	pdfExportFilename string
+	datasets                []worker.Dataset
+	lastRationalize         worker.RationalizeRequest
+	rationalizeCalled       bool
+	lastPDFExtract          worker.PDFExtractOptions
+	lastPreviewReq          worker.StagedPreviewRequest
+	stagedColumns           []string
+	stagedColumnsNormalized []string
+	exportFilename          string
+	pdfExportFilename       string
 }
 
 func (f *fakeWorker) Health(_ context.Context) (worker.HealthInfo, error) {
@@ -43,6 +46,14 @@ func (f *fakeWorker) ListDatasets(_ context.Context) ([]worker.Dataset, error) {
 }
 
 func (f *fakeWorker) StageFiles(_ context.Context, files []worker.UploadPart) ([]worker.StagedFile, error) {
+	cols := f.stagedColumns
+	if cols == nil {
+		cols = []string{"First Name", "Total Amount ($)"}
+	}
+	normCols := f.stagedColumnsNormalized
+	if normCols == nil {
+		normCols = []string{"first_name", "total_amount"}
+	}
 	out := make([]worker.StagedFile, 0, len(files))
 	for _, p := range files {
 		_, _ = io.Copy(io.Discard, p.Reader)
@@ -50,16 +61,29 @@ func (f *fakeWorker) StageFiles(_ context.Context, files []worker.UploadPart) ([
 			StagedID:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			Filename:          p.Filename,
 			SourceType:        "csv",
-			Columns:           []string{"id", "name"},
-			ColumnsNormalized: []string{"id", "name"},
-			Rows:              [][]string{{"1", "alpha"}},
+			Columns:           cols,
+			ColumnsNormalized: normCols,
+			Rows:              [][]string{{"Alice", "100"}},
 		})
 	}
 	return out, nil
 }
 
-func (f *fakeWorker) PreviewStaged(_ context.Context, _ string, _ worker.StagedPreviewRequest) (worker.StagedPreview, error) {
-	return worker.StagedPreview{Columns: []string{"id"}, Rows: [][]string{{"1"}}}, nil
+func (f *fakeWorker) PreviewStaged(_ context.Context, _ string, req worker.StagedPreviewRequest) (worker.StagedPreview, error) {
+	f.lastPreviewReq = req
+	cols := f.stagedColumns
+	if cols == nil {
+		cols = []string{"First Name", "Total Amount ($)"}
+	}
+	normCols := f.stagedColumnsNormalized
+	if normCols == nil {
+		normCols = []string{"first_name", "total_amount"}
+	}
+	return worker.StagedPreview{
+		Columns:           cols,
+		ColumnsNormalized: normCols,
+		Rows:              [][]string{{"Alice", "100"}},
+	}, nil
 }
 
 func (f *fakeWorker) ConfirmImport(_ context.Context, _ []worker.ConfirmItem) (worker.ConfirmResponse, error) {
@@ -981,5 +1005,141 @@ func TestPDFRationalizeTabRendersPresetsWithoutScriptTags(t *testing.T) {
 		if !ids[required] {
 			t.Fatalf("expected preset %q in #pdf-presets-data, got ids=%v", required, ids)
 		}
+	}
+}
+
+func TestImportPreviewReflectsNormalizeColumnsCheckbox(t *testing.T) {
+	fw := &fakeWorker{
+		stagedColumns:           []string{"First Name", "Total <Amount> ($)"},
+		stagedColumnsNormalized: []string{"first_name", "total_amount"},
+	}
+	cfg := config.Config{
+		Host:           "127.0.0.1",
+		Port:           3000,
+		DataDir:        t.TempDir(),
+		SecretsDir:     t.TempDir(),
+		MaxUploadBytes: 10 * 1024 * 1024,
+		QueryTimeout:   5 * time.Second,
+		IngestTimeout:  10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	initRec := httptest.NewRecorder()
+	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+	csrfCookie := initRec.Result().Cookies()[0]
+
+	// 1. Initial POST /datasets/stage has normalize_0 checked by default, so normalized columns are shown
+	//    and the normalize checkbox triggers /datasets/staged/{id}/preview on change.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, _ := mw.CreateFormFile("files", "sales.csv")
+	_, _ = part.Write([]byte("First Name,Total <Amount> ($)\nAlice,100\n"))
+	_ = mw.Close()
+
+	stageReq := httptest.NewRequest(http.MethodPost, testOrigin+"/datasets/stage", &buf)
+	stageReq.Header.Set("Content-Type", mw.FormDataContentType())
+	stageReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	stageReq.AddCookie(csrfCookie)
+	stageRec := httptest.NewRecorder()
+	srv.ServeHTTP(stageRec, stageReq)
+	if stageRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /datasets/stage, got %d: %s", stageRec.Code, stageRec.Body.String())
+	}
+	stageBody := stageRec.Body.String()
+	if !strings.Contains(stageBody, ">first_name</th>") || !strings.Contains(stageBody, ">total_amount</th>") {
+		t.Fatalf("expected normalized column headers on initial stage preview (normalize checked by default), got: %s", stageBody)
+	}
+	if strings.Contains(stageBody, ">First Name</th>") {
+		t.Fatalf("did not expect unnormalized header when normalize_0 is checked by default")
+	}
+	normInputRe := regexp.MustCompile(`<input[^>]*name="normalize_0"[^>]*>`)
+	normTag := normInputRe.FindString(stageBody)
+	if normTag == "" {
+		t.Fatalf("missing normalize_0 checkbox in staged preview HTML")
+	}
+	if !strings.Contains(normTag, `hx-post="/datasets/staged/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/preview"`) ||
+		!strings.Contains(normTag, `hx-target="#staged-table-0"`) {
+		t.Fatalf("normalize_0 checkbox must trigger HTMX preview swap, got tag: %s", normTag)
+	}
+
+	postPreview := func(form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, testOrigin+"/datasets/staged/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/preview", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. Preview with normalize_0=true renders normalized column names.
+	normRec := postPreview(url.Values{
+		"idx":          {"0"},
+		"skip_rows_0":  {"0"},
+		"has_header_0": {"true"},
+		"normalize_0":  {"true"},
+	})
+	if normRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from normalized preview, got %d", normRec.Code)
+	}
+	normBody := normRec.Body.String()
+	if !strings.Contains(normBody, ">first_name</th>") || !strings.Contains(normBody, ">total_amount</th>") {
+		t.Fatalf("expected normalized headers when normalize_0=true, got: %s", normBody)
+	}
+	if strings.Contains(normBody, ">First Name</th>") {
+		t.Fatalf("did not expect original headers when normalize_0=true, got: %s", normBody)
+	}
+	if !fw.lastPreviewReq.HasHeader {
+		t.Fatalf("expected HasHeader=true when has_header_0=true")
+	}
+
+	// 3. Preview with normalize_0 unchecked (omitted) renders HTML-escaped original column names.
+	origRec := postPreview(url.Values{
+		"idx":          {"0"},
+		"skip_rows_0":  {"0"},
+		"has_header_0": {"true"},
+	})
+	if origRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from unnormalized preview, got %d", origRec.Code)
+	}
+	origBody := origRec.Body.String()
+	if !strings.Contains(origBody, ">First Name</th>") || !strings.Contains(origBody, ">Total &lt;Amount&gt; ($)</th>") {
+		t.Fatalf("expected escaped original headers when normalize_0 is unchecked, got: %s", origBody)
+	}
+	if strings.Contains(origBody, "<Amount>") {
+		t.Fatalf("untrusted column header was NOT HTML-escaped!")
+	}
+	if strings.Contains(origBody, ">first_name</th>") {
+		t.Fatalf("did not expect normalized headers when normalize_0 is unchecked, got: %s", origBody)
+	}
+
+	// 4. Parquet-style preview (no skip_rows_0 or has_header_0 inputs) defaults HasHeader=true
+	//    and still respects normalize_0 toggle.
+	pqRec := postPreview(url.Values{
+		"idx":         {"0"},
+		"normalize_0": {"true"},
+	})
+	if pqRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from parquet-style preview, got %d", pqRec.Code)
+	}
+	if !fw.lastPreviewReq.HasHeader {
+		t.Fatalf("expected HasHeader=true when skip_rows_0 is absent (parquet)")
+	}
+	if !strings.Contains(pqRec.Body.String(), ">first_name</th>") {
+		t.Fatalf("expected normalized headers for parquet preview, got: %s", pqRec.Body.String())
+	}
+
+	// 5. Fallback: if worker returns empty ColumnsNormalized, preview still renders original columns.
+	fw.stagedColumnsNormalized = []string{}
+	fbRec := postPreview(url.Values{
+		"idx":          {"0"},
+		"skip_rows_0":  {"0"},
+		"has_header_0": {"true"},
+		"normalize_0":  {"true"},
+	})
+	if fbRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from fallback preview, got %d", fbRec.Code)
+	}
+	if !strings.Contains(fbRec.Body.String(), ">First Name</th>") {
+		t.Fatalf("expected fallback to original columns when ColumnsNormalized is empty, got: %s", fbRec.Body.String())
 	}
 }
