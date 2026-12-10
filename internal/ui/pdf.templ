@@ -961,7 +961,7 @@ templ pdfExtractedReferencePane(doc worker.PDFDocumentDetail) {
 
 templ pdfRationalizeTab(vm PDFWorkspaceVM) {
 	<div class="space-y-4">
-		@templ.JSONScript("pdf-presets-data", PDFPresets())
+		<div id="pdf-presets-data" hidden aria-hidden="true">{ MarshalJSON(PDFPresets()) }</div>
 		<div id="pdf-rationalize-results">
 			if vm.RationalizeError != "" {
 				@PDFRationalizeError(vm.RationalizeError)

@@ -62,6 +62,15 @@ func nextSortDir(activeCol, targetCol, currentDir string) string {
 	return "asc"
 }
 
+// MarshalJSON encodes v as compact JSON, falling back to "{}" on error.
+func MarshalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
 func pageVals(sql string, offset, limit int, search, sortCol, sortDir string) string {
 	payload := map[string]any{
 		"sql":            sql,
@@ -71,9 +80,5 @@ func pageVals(sql string, offset, limit int, search, sortCol, sortDir string) st
 		"sort_column":    sortCol,
 		"sort_direction": sortDir,
 	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return "{}"
-	}
-	return string(b)
+	return MarshalJSON(payload)
 }

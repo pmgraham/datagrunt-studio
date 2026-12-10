@@ -15,7 +15,7 @@ templ DatasetRail(datasets []worker.Dataset, activeID string, oob bool) {
 		class="w-72 shrink-0 bg-panel border-r border-subtle flex flex-col overflow-hidden"
 		aria-label="Session datasets"
 	>
-		@templ.JSONScript("sql-schema-data", BuildSchemaCatalog(datasets))
+		<div id="sql-schema-data" hidden aria-hidden="true">{ MarshalJSON(BuildSchemaCatalog(datasets)) }</div>
 		<div class="px-3 py-2.5 border-b border-subtle flex items-center justify-between">
 			<span class="text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">
 				Datasets ({ fmt.Sprintf("%d", len(datasets)) })
