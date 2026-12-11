@@ -1,0 +1,493 @@
+name: Dependabot Auto-Resolver
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  issues:
+    types: [opened, reopened, labeled]
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run verification gates without mutating GitHub PRs or issues"
+        required: false
+        type: boolean
+        default: false
+      use_ai:
+        description: "Enable optional Antigravity breaking-change review when GEMINI_API_KEY is available"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependabot-${{ github.event_name == 'issues' && format('issue-{0}', github.event.issue.number) || github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_run' && format('ci-run-{0}', github.event.workflow_run.id) || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  verify-before:
+    name: Verify base snapshot (before)
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Install tesseract-ocr for PDF OCR support
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Capture before snapshot
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 scripts/dependabot_resolver.py snapshot \
+            --repo-dir . \
+            --label before \
+            --out /tmp/before-snapshot.json || rc=$?
+          test -s /tmp/before-snapshot.json
+          echo "Before snapshot completed with exit code $rc"
+
+      - name: Upload before snapshot artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: before-snapshot-${{ github.event.pull_request.number }}
+          path: /tmp/before-snapshot.json
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-after:
+    name: Verify PR head snapshot (after)
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PR head commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Checkout trusted resolver script from base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .trusted-base
+          sparse-checkout: scripts/dependabot_resolver.py
+          persist-credentials: false
+
+      - name: Stage trusted resolver script outside workspace
+        run: |
+          set -euo pipefail
+          cp .trusted-base/scripts/dependabot_resolver.py /tmp/dependabot_resolver.py
+          rm -rf .trusted-base
+
+      - name: Install tesseract-ocr for PDF OCR support
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Capture after snapshot using trusted resolver
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 /tmp/dependabot_resolver.py snapshot \
+            --repo-dir . \
+            --label after \
+            --out /tmp/after-snapshot.json || rc=$?
+          test -s /tmp/after-snapshot.json
+          echo "After snapshot completed with exit code $rc"
+
+      - name: Upload after snapshot artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: after-snapshot-${{ github.event.pull_request.number }}
+          path: /tmp/after-snapshot.json
+          retention-days: 1
+          if-no-files-found: error
+
+  resolve-pr:
+    name: Evaluate and resolve Dependabot PR
+    needs: [verify-before, verify-after]
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout base branch only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      - name: Download before snapshot artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: before-snapshot-${{ github.event.pull_request.number }}
+          path: /tmp/snapshots/before
+
+      - name: Download after snapshot artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: after-snapshot-${{ github.event.pull_request.number }}
+          path: /tmp/snapshots/after
+
+      - name: Evaluate PR and approve/merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TARGET_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          uv pip install --quiet pyyaml || true
+          args=(
+            --repo "$TARGET_REPO"
+            --pr "$PR_NUMBER"
+            --before-snapshot /tmp/snapshots/before/before-snapshot.json
+            --after-snapshot /tmp/snapshots/after/after-snapshot.json
+            --approve-and-merge
+          )
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4 || true
+            args+=(--use-ai)
+          fi
+          python3 scripts/dependabot_resolver.py evaluate-pr "${args[@]}"
+
+  resolve-on-ci-complete:
+    name: Resolve Dependabot PR after CI completion
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Install tesseract-ocr for PDF OCR support
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      - name: Lookup open PR for CI branch and resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          PR_NUM="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$HEAD_BRANCH" --state open --json number --jq '.[0].number')"
+          if [ -z "$PR_NUM" ] || [ "$PR_NUM" = "null" ]; then
+            echo "No open PR found for branch $HEAD_BRANCH; skipping."
+            exit 0
+          fi
+          gh auth setup-git
+          uv pip install --quiet pyyaml || true
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --pr "$PR_NUM"
+          )
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4 || true
+            args+=(--use-ai)
+          fi
+          python3 scripts/dependabot_resolver.py resolve-pr "${args[@]}"
+
+  resolve-issue:
+    name: Resolve Dependabot issue
+    if: >-
+      github.event_name == 'issues' &&
+      (
+        github.event.issue.user.login == 'dependabot[bot]' ||
+        (
+          contains(github.event.issue.labels.*.name, 'dependabot') &&
+          (
+            github.event.issue.author_association == 'OWNER' ||
+            github.event.issue.author_association == 'MEMBER' ||
+            github.event.issue.author_association == 'COLLABORATOR'
+          )
+        )
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Install tesseract-ocr for PDF OCR support
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      - name: Resolve Dependabot issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          uv pip install --quiet pyyaml || true
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --issue "$ISSUE_NUMBER"
+          )
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4 || true
+            args+=(--use-ai)
+          fi
+          python3 scripts/dependabot_resolver.py resolve-issue "${args[@]}"
+
+  discover:
+    name: Discover open Dependabot PRs and issues
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+      issues: ${{ steps.discover.outputs.issues }}
+      has_prs: ${{ steps.discover.outputs.has_prs }}
+      has_issues: ${{ steps.discover.outputs.has_issues }}
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Discover open Dependabot items
+        id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DISCOVER_JSON="$(python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY")"
+          echo "$DISCOVER_JSON"
+          python3 - <<'PY' "$DISCOVER_JSON"
+          import json
+          import os
+          import sys
+
+          data = json.loads(sys.argv[1])
+          prs = data.get("prs", [])
+          issues = data.get("issues", [])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"prs={json.dumps(prs)}\n")
+              fh.write(f"issues={json.dumps(issues)}\n")
+              fh.write(f"has_prs={'true' if prs else 'false'}\n")
+              fh.write(f"has_issues={'true' if issues else 'false'}\n")
+          PY
+
+  sweep-prs:
+    name: Sweep Dependabot PR #${{ matrix.pr }}
+    needs: discover
+    if: needs.discover.outputs.has_prs == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        pr: ${{ fromJson(needs.discover.outputs.prs) }}
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Install tesseract-ocr for PDF OCR support
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      - name: Resolve Dependabot PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PR_NUMBER: ${{ matrix.pr }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_USE_AI: ${{ github.event_name == 'schedule' && 'true' || inputs.use_ai }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          uv pip install --quiet pyyaml || true
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --pr "$PR_NUMBER"
+          )
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ "${INPUT_USE_AI:-true}" = "true" ] && [ -n "${GEMINI_API_KEY:-}" ]; then
+            uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4 || true
+            args+=(--use-ai)
+          fi
+          python3 scripts/dependabot_resolver.py resolve-pr "${args[@]}"
+
+  sweep-issues:
+    name: Sweep Dependabot issue #${{ matrix.issue }}
+    needs: [discover, sweep-prs]
+    if: always() && (needs.discover.result == 'success') && (needs.discover.outputs.has_issues == 'true')
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        issue: ${{ fromJson(needs.discover.outputs.issues) }}
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Install tesseract-ocr for PDF OCR support
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      - name: Resolve Dependabot issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ISSUE_NUMBER: ${{ matrix.issue }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_USE_AI: ${{ github.event_name == 'schedule' && 'true' || inputs.use_ai }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          uv pip install --quiet pyyaml || true
+          args=(
+            --repo "$GITHUB_REPOSITORY"
+            --issue "$ISSUE_NUMBER"
+          )
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ "${INPUT_USE_AI:-true}" = "true" ] && [ -n "${GEMINI_API_KEY:-}" ]; then
+            uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4 || true
+            args+=(--use-ai)
+          fi
+          python3 scripts/dependabot_resolver.py resolve-issue "${args[@]}"
