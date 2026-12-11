@@ -170,6 +170,7 @@ def test_skips_install_when_tesseract_already_present(tmp_path: Path) -> None:
         {
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "APT_ETC_DIR": str(tmp_path / "missing_apt"),
+            "TESSERACT_BIN": str(bin_dir / "tesseract"),
             "USE_SUDO": "0",
         },
     )
@@ -194,6 +195,7 @@ def test_excludes_third_party_sources_and_preserves_etc_apt(tmp_path: Path) -> N
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "APT_ETC_DIR": str(apt_dir),
             "APT_GET_BIN": str(bin_dir / "apt-get"),
+            "TESSERACT_BIN": str(bin_dir / "tesseract"),
             "USE_SUDO": "0",
         },
     )
@@ -240,6 +242,7 @@ def test_falls_back_to_kernel_mirror_without_mutating_etc_apt(tmp_path: Path) ->
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "APT_ETC_DIR": str(apt_dir),
             "APT_GET_BIN": str(bin_dir / "apt-get"),
+            "TESSERACT_BIN": str(bin_dir / "tesseract"),
             "USE_SUDO": "0",
         },
     )
@@ -271,6 +274,7 @@ def test_fails_closed_when_no_official_sources_found(tmp_path: Path) -> None:
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "APT_ETC_DIR": str(apt_dir),
             "APT_GET_BIN": str(bin_dir / "apt-get"),
+            "TESSERACT_BIN": str(bin_dir / "tesseract"),
             "USE_SUDO": "0",
         },
     )
@@ -293,6 +297,7 @@ def test_fails_closed_when_primary_and_fallback_both_fail(tmp_path: Path) -> Non
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "APT_ETC_DIR": str(apt_dir),
             "APT_GET_BIN": str(bin_dir / "apt-get"),
+            "TESSERACT_BIN": str(bin_dir / "tesseract"),
             "USE_SUDO": "0",
         },
     )
@@ -314,6 +319,7 @@ def test_fails_closed_when_tesseract_missing_after_install(tmp_path: Path) -> No
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "APT_ETC_DIR": str(apt_dir),
             "APT_GET_BIN": str(bin_dir / "apt-get"),
+            "TESSERACT_BIN": str(bin_dir / "tesseract"),
             "USE_SUDO": "0",
         },
     )

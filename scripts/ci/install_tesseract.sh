@@ -5,6 +5,7 @@ shopt -s inherit_errexit
 
 readonly APT_ETC_DIR="${APT_ETC_DIR:-/etc/apt}"
 readonly APT_GET_BIN="${APT_GET_BIN:-apt-get}"
+readonly TESSERACT_BIN="${TESSERACT_BIN:-tesseract}"
 readonly USE_SUDO="${USE_SUDO:-auto}"
 readonly KERNEL_UBUNTU_MIRROR="https://mirrors.edge.kernel.org/ubuntu/"
 readonly APT_TIMEOUT_SEC="${APT_TIMEOUT_SEC:-120}"
@@ -101,7 +102,7 @@ install_once() {
 }
 
 main() {
-  if command -v tesseract >/dev/null 2>&1; then
+  if command -v "$TESSERACT_BIN" >/dev/null 2>&1; then
     printf '[install_tesseract] tesseract already installed\n'
     return 0
   fi
@@ -114,7 +115,7 @@ main() {
     install_once
   fi
 
-  if ! command -v tesseract >/dev/null 2>&1 || ! tesseract --version >/dev/null 2>&1; then
+  if ! command -v "$TESSERACT_BIN" >/dev/null 2>&1 || ! "$TESSERACT_BIN" --version >/dev/null 2>&1; then
     printf 'error: tesseract binary unavailable after apt-get install\n' >&2
     exit 1
   fi
