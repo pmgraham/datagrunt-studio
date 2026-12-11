@@ -1,8 +1,6 @@
 name: Dependabot Auto-Resolver
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -27,185 +25,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependabot-${{ github.event_name == 'issues' && format('issue-{0}', github.event.issue.number) || github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_run' && format('ci-run-{0}', github.event.workflow_run.id) || format('{0}-{1}', github.event_name, github.run_id) }}
+  group: dependabot-${{ github.event_name == 'issues' && format('issue-{0}', github.event.issue.number) || github.event_name == 'workflow_run' && format('ci-run-{0}', github.event.workflow_run.id) || format('{0}-{1}', github.event_name, github.run_id) }}
   cancel-in-progress: false
 
 jobs:
-  verify-before:
-    name: Verify base snapshot (before)
-    if: >-
-      github.event_name == 'pull_request_target' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Checkout base commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-
-      - name: Install tesseract-ocr for PDF OCR support
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-
-      - name: Capture before snapshot
-        run: |
-          set -euo pipefail
-          rc=0
-          python3 scripts/dependabot_resolver.py snapshot \
-            --repo-dir . \
-            --label before \
-            --out /tmp/before-snapshot.json || rc=$?
-          test -s /tmp/before-snapshot.json
-          echo "Before snapshot completed with exit code $rc"
-
-      - name: Upload before snapshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: before-snapshot-${{ github.event.pull_request.number }}
-          path: /tmp/before-snapshot.json
-          retention-days: 1
-          if-no-files-found: error
-
-  verify-after:
-    name: Verify PR head snapshot (after)
-    if: >-
-      github.event_name == 'pull_request_target' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Checkout PR head commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Checkout trusted resolver script from base commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: .trusted-base
-          sparse-checkout: scripts/dependabot_resolver.py
-          persist-credentials: false
-
-      - name: Stage trusted resolver script outside workspace
-        run: |
-          set -euo pipefail
-          cp .trusted-base/scripts/dependabot_resolver.py /tmp/dependabot_resolver.py
-          rm -rf .trusted-base
-
-      - name: Install tesseract-ocr for PDF OCR support
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-
-      - name: Capture after snapshot using trusted resolver
-        run: |
-          set -euo pipefail
-          rc=0
-          python3 /tmp/dependabot_resolver.py snapshot \
-            --repo-dir . \
-            --label after \
-            --out /tmp/after-snapshot.json || rc=$?
-          test -s /tmp/after-snapshot.json
-          echo "After snapshot completed with exit code $rc"
-
-      - name: Upload after snapshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: after-snapshot-${{ github.event.pull_request.number }}
-          path: /tmp/after-snapshot.json
-          retention-days: 1
-          if-no-files-found: error
-
-  resolve-pr:
-    name: Evaluate and resolve Dependabot PR
-    needs: [verify-before, verify-after]
-    if: >-
-      github.event_name == 'pull_request_target' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
-    permissions:
-      contents: write
-      pull-requests: write
-      issues: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout base branch only
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          ref: ${{ github.event.pull_request.base.ref }}
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-          activate-environment: true
-
-      - name: Download before snapshot artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: before-snapshot-${{ github.event.pull_request.number }}
-          path: /tmp/snapshots/before
-
-      - name: Download after snapshot artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: after-snapshot-${{ github.event.pull_request.number }}
-          path: /tmp/snapshots/after
-
-      - name: Evaluate PR and approve/merge
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TARGET_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          uv pip install --quiet pyyaml || true
-          args=(
-            --repo "$TARGET_REPO"
-            --pr "$PR_NUMBER"
-            --before-snapshot /tmp/snapshots/before/before-snapshot.json
-            --after-snapshot /tmp/snapshots/after/after-snapshot.json
-            --approve-and-merge
-          )
-          if [ -n "${GEMINI_API_KEY:-}" ]; then
-            uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4 || true
-            args+=(--use-ai)
-          fi
-          python3 scripts/dependabot_resolver.py evaluate-pr "${args[@]}"
-
   resolve-on-ci-complete:
     name: Resolve Dependabot PR after CI completion
     if: >-
@@ -234,12 +57,14 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           activate-environment: true
+          enable-cache: false
 
       - name: Lookup open PR for CI branch and resolve
         env:
@@ -300,12 +125,14 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           activate-environment: true
+          enable-cache: false
 
       - name: Resolve Dependabot issue
         env:
@@ -399,12 +226,14 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           activate-environment: true
+          enable-cache: false
 
       - name: Resolve Dependabot PR
         env:
@@ -459,12 +288,14 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           activate-environment: true
+          enable-cache: false
 
       - name: Resolve Dependabot issue
         env:

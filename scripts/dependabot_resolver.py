@@ -464,7 +464,12 @@ def _infer_ecosystem_from_files(changed_files: Sequence[str], title: str, body: 
         combined = f"{title}\n{body}".lower()
         if "in /worker" in combined or "pyproject.toml" in combined or "uv.lock" in combined:
             return "uv"
-        if "go.mod" in combined or "golang.org/" in combined or "gomod" in combined:
+        if (
+            "go.mod" in combined
+            or "go.sum" in combined
+            or "gomod" in combined
+            or re.search(r"(?:^|[\s(`\"'])golang\.org/x/", combined) is not None
+        ):
             return "gomod"
         if ".github/workflows" in combined or "github-actions" in combined or "actions/" in combined:
             return "github-actions"
