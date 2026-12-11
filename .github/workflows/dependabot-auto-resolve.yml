@@ -51,7 +51,9 @@ jobs:
           persist-credentials: false
 
       - name: Install tesseract-ocr for PDF OCR support
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+        run: |
+          set -euo pipefail
+          timeout 300 ./scripts/ci/install_tesseract.sh
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -119,7 +121,9 @@ jobs:
           persist-credentials: false
 
       - name: Install tesseract-ocr for PDF OCR support
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+        run: |
+          set -euo pipefail
+          timeout 300 ./scripts/ci/install_tesseract.sh
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -220,7 +224,9 @@ jobs:
           persist-credentials: false
 
       - name: Install tesseract-ocr for PDF OCR support
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+        run: |
+          set -euo pipefail
+          timeout 300 ./scripts/ci/install_tesseract.sh
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -282,7 +288,9 @@ jobs:
           persist-credentials: false
 
       - name: Install tesseract-ocr for PDF OCR support
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+        run: |
+          set -euo pipefail
+          timeout 300 ./scripts/ci/install_tesseract.sh
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
