@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
@@ -50,7 +51,7 @@ _CMD_TIMEOUT_SECONDS: Final[float] = 30.0
 _TEST_TIMEOUT_SECONDS: Final[float] = 300.0
 _SMOKE_TIMEOUT_SECONDS: Final[float] = 120.0
 _CI_POLL_INTERVAL_SECONDS: Final[float] = 10.0
-_CI_MAX_POLL_SECONDS: Final[float] = 300.0
+_CI_MAX_POLL_SECONDS: Final[float] = 600.0
 _MAX_DIFF_CHARS: Final[int] = 25_000
 _MAX_BODY_CHARS: Final[int] = 12_000
 
@@ -116,11 +117,11 @@ _PYTEST_LINE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"^(FAILED|ERROR|SKIPPED)\s+([^\s]+?\.py::\S+)")
 _TITLE_BUMP_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s,;]+)\s+to\s+([^\s,;]+)",
+    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s,;]+)\s+to\s+([^\s,;]+)",
     re.IGNORECASE,
 )
 _TITLE_BUMP_IN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+([^\s,;]+)",
+    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+([^\s,;]+)",
     re.IGNORECASE,
 )
 _BODY_BUMPS_RE: Final[re.Pattern[str]] = re.compile(
@@ -473,6 +474,88 @@ def _infer_ecosystem_from_files(changed_files: Sequence[str], title: str, body: 
             return "gomod"
         if ".github/workflows" in combined or "github-actions" in combined or "actions/" in combined:
             return "github-actions"
+    return "unknown"
+
+
+def _normalize_py_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _infer_ecosystem_from_repo(repo_dir: Path, package: str) -> str:
+    """Infer ecosystem ('gomod', 'uv', 'github-actions', or 'unknown') from repo manifests."""
+    pkg = package.strip()
+    if not pkg:
+        return "unknown"
+    pkg_lower = pkg.lower()
+    resolved_repo = Path(repo_dir).resolve()
+
+    go_mod = resolved_repo / "go.mod"
+    if go_mod.is_file():
+        for raw_line in go_mod.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("//", 1)[0].strip()
+            if not line or line in {"(", ")"}:
+                continue
+            if line.startswith("module ") or line.startswith("go ") or line.startswith("toolchain "):
+                continue
+            if line.startswith("require "):
+                line = line[len("require ") :].strip()
+                if not line or line == "(":
+                    continue
+            tokens = line.split()
+            if tokens:
+                mod_path = tokens[0].lower()
+                if pkg_lower == mod_path or pkg_lower.startswith(f"{mod_path}/"):
+                    return "gomod"
+
+    pyproject = resolved_repo / "worker" / "pyproject.toml"
+    if pyproject.is_file():
+        norm_pkg = _normalize_py_pkg_name(pkg)
+        py_text = pyproject.read_text(encoding="utf-8", errors="replace")
+        dep_specs: list[str] = []
+        try:
+            parsed = tomllib.loads(py_text)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            project = parsed.get("project")
+            if isinstance(project, dict):
+                deps = project.get("dependencies")
+                if isinstance(deps, list):
+                    dep_specs.extend(str(d) for d in deps)
+                opt_deps = project.get("optional-dependencies")
+                if isinstance(opt_deps, dict):
+                    for group in opt_deps.values():
+                        if isinstance(group, list):
+                            dep_specs.extend(str(d) for d in group)
+            dep_groups = parsed.get("dependency-groups")
+            if isinstance(dep_groups, dict):
+                for group in dep_groups.values():
+                    if isinstance(group, list):
+                        dep_specs.extend(str(d) for d in group if isinstance(d, str))
+        else:
+            dep_specs.extend(re.findall(r'["\']([^"\']+)["\']', py_text))
+
+        for spec in dep_specs:
+            match = re.match(r"^\s*([A-Za-z0-9._-]+)", spec)
+            if match is not None and _normalize_py_pkg_name(match.group(1)) == norm_pkg:
+                return "uv"
+
+    wf_dir = resolved_repo / ".github" / "workflows"
+    if wf_dir.is_dir():
+        for wf_file in sorted(wf_dir.iterdir()):
+            if not wf_file.is_file() or wf_file.suffix not in {".yml", ".yaml"}:
+                continue
+            for line in wf_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip().startswith("#"):
+                    continue
+                uses_match = _USES_RE.match(line)
+                if uses_match is None:
+                    continue
+                ref_spec = uses_match.group(1).strip("\"'")
+                action_name, sep, _ = ref_spec.partition("@")
+                if sep == "@" and (action_name.lower() == pkg_lower or action_name.lower().startswith(f"{pkg_lower}/")):
+                    return "github-actions"
+
     return "unknown"
 
 
@@ -1158,6 +1241,7 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
     """Run Go vet/test, Python pytest/ruff, and optional isolated loopback smoke test."""
     resolved_repo = Path(repo_dir).resolve()
     errors: list[str] = []
+    clean_env = _clean_uv_env()
 
     rc_sha, commit_sha, _ = run_command(["git", "rev-parse", "HEAD"], cwd=resolved_repo)
     if rc_sha != 0 or not commit_sha:
@@ -1171,7 +1255,12 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
         go_skipped: tuple[str, ...] = ()
         errors.append("go binary not found in PATH")
     else:
-        rc_vet, _, err_vet = run_command([go_bin, "vet", "./..."], cwd=resolved_repo, timeout=_TEST_TIMEOUT_SECONDS)
+        rc_vet, _, err_vet = run_command(
+            [go_bin, "vet", "./..."],
+            cwd=resolved_repo,
+            timeout=_TEST_TIMEOUT_SECONDS,
+            env=clean_env,
+        )
         go_vet_ok = rc_vet == 0
         if not go_vet_ok:
             errors.append(f"go vet failed: {err_vet}")
@@ -1180,6 +1269,7 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
             [go_bin, "test", "-race", "-json", "./..."],
             cwd=resolved_repo,
             timeout=_TEST_TIMEOUT_SECONDS,
+            env=clean_env,
         )
         go_passed, go_failed, go_skipped = parse_go_test_json(out_go_test)
         if rc_go_test != 0 and not go_failed:
@@ -1202,6 +1292,7 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
                 [str(pytest_bin), "-v"],
                 cwd=worker_dir,
                 timeout=_TEST_TIMEOUT_SECONDS,
+                env=clean_env,
             )
             py_passed, py_failed, py_skipped = parse_pytest_verbose(out_py)
             if rc_py != 0 and not py_failed:
@@ -1214,11 +1305,13 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
                 [str(ruff_bin), "check", "studio_worker", "tests"],
                 cwd=worker_dir,
                 timeout=_CMD_TIMEOUT_SECONDS,
+                env=clean_env,
             )
             rc_rf, out_rf, err_rf = run_command(
                 [str(ruff_bin), "format", "--check", "."],
                 cwd=worker_dir,
                 timeout=_CMD_TIMEOUT_SECONDS,
+                env=clean_env,
             )
             ruff_ok = rc_rc == 0 and rc_rf == 0
             if rc_rc != 0:
@@ -1240,12 +1333,13 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
                 [go_bin, "build", "-trimpath", "-o", str(bin_dir / "studio"), "./cmd/studio"],
                 cwd=resolved_repo,
                 timeout=_TEST_TIMEOUT_SECONDS,
+                env=clean_env,
             )
             if rc_build != 0:
                 errors.append(f"go build failed before smoke test: {err_build}")
             else:
                 smoke_port = _allocate_loopback_port()
-                smoke_env = dict(os.environ)
+                smoke_env = _clean_uv_env()
                 smoke_env["SMOKE_PORT"] = str(smoke_port)
                 rc_smoke, out_smoke, err_smoke = run_command(
                     [str(smoke_script)],
@@ -1400,13 +1494,16 @@ def _post_pr_block(repo: str, pr_number: int, comment_body: str, *, gh_env: Mapp
 
 
 def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> tuple[str, str]:
-    """Return ('pass'|'pending'|'fail', detail) for PR checks."""
+    """Return ('pass'|'pending'|'fail'|'no_checks'|'empty', detail) for PR checks."""
     rc, out, err = run_command(
         ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--json", "name,state,bucket"],
         env=gh_env,
     )
     if rc != 0:
-        return "fail", err or out or "Failed to query gh pr checks"
+        msg = err or out or "Failed to query gh pr checks"
+        if "no checks reported" in f"{err}\n{out}".lower():
+            return "no_checks", msg
+        return "fail", msg
     try:
         checks = json.loads(out or "[]")
     except json.JSONDecodeError as exc:
@@ -1414,6 +1511,9 @@ def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str])
 
     if not isinstance(checks, list):
         return "fail", "Unexpected gh pr checks output"
+
+    if checks == []:
+        return "empty", "No CI checks reported yet"
 
     failing = [c.get("name", "?") for c in checks if isinstance(c, dict) and c.get("bucket") in {"fail", "cancel"}]
     if failing:
@@ -1432,15 +1532,29 @@ def _wait_for_pr_checks(
     *,
     gh_env: Mapping[str, str],
     max_wait_seconds: float = _CI_MAX_POLL_SECONDS,
+    expect_checks: bool = False,
+    empty_grace_seconds: float = 60.0,
 ) -> tuple[bool, str]:
-    deadline = time.monotonic() + max_wait_seconds
+    start = time.monotonic()
+    deadline = start + max_wait_seconds
     while True:
         status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
         if status == "pass":
             return True, detail
         if status == "fail":
             return False, detail
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        elapsed = now - start
+        if status in {"no_checks", "empty"}:
+            if expect_checks and elapsed < empty_grace_seconds and now < deadline:
+                time.sleep(_CI_POLL_INTERVAL_SECONDS)
+                continue
+            if not expect_checks and status == "empty":
+                return True, "All 0 CI checks passing"
+            if status == "no_checks":
+                return False, detail
+            return True, "No CI checks reported after grace period"
+        if now >= deadline:
             return False, f"Timed out waiting for CI checks: {detail}"
         time.sleep(_CI_POLL_INTERVAL_SECONDS)
 
@@ -1452,58 +1566,121 @@ def _approve_and_merge_pr(
     audit_body: str,
     *,
     gh_env: Mapping[str, str],
+    expect_checks: bool = False,
 ) -> tuple[bool, bool, str | None, str | None]:
     """Ensure branch up to date + CI passing, approve (with 403 fallback), and squash-merge.
 
     Returns (approved, merged, approval_note, error_reason).
     """
-    merge_state = str(pr_meta.get("mergeStateStatus", "")).upper()
-    if merge_state == "BEHIND":
-        rc_upd, _, err_upd = run_command(
-            ["gh", "pr", "update-branch", str(pr_number), "--repo", repo],
+    if str(pr_meta.get("state", "")).upper() == "MERGED":
+        return False, True, "Already merged", None
+
+    max_attempts = 4
+    approved = False
+    approval_note: str | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        if attempt == 1:
+            current_meta: Mapping[str, object] = pr_meta
+        else:
+            try:
+                refreshed_meta = _gh_json(
+                    ["pr", "view", str(pr_number), "--repo", repo, "--json", "mergeStateStatus,state,mergeable"],
+                    gh_env=gh_env,
+                )
+            except Exception as exc:
+                return approved, False, approval_note, f"Failed to refresh PR #{pr_number} state: {exc}"
+            if not isinstance(refreshed_meta, Mapping):
+                return approved, False, approval_note, f"Invalid PR metadata response while refreshing PR #{pr_number}"
+            current_meta = refreshed_meta
+            if str(current_meta.get("state", "")).upper() == "MERGED":
+                return approved, True, approval_note, None
+
+        merge_state = str(current_meta.get("mergeStateStatus", "")).upper()
+        did_update_branch = False
+        if merge_state == "BEHIND":
+            rc_upd, out_upd, err_upd = run_command(
+                ["gh", "pr", "update-branch", str(pr_number), "--repo", repo],
+                env=gh_env,
+                timeout=60.0,
+            )
+            upd_msg = f"{err_upd}\n{out_upd}".lower()
+            if rc_upd != 0:
+                if "already" not in upd_msg and "up to date" not in upd_msg:
+                    return approved, False, approval_note, f"Failed to update BEHIND branch: {err_upd or out_upd}"
+            else:
+                did_update_branch = True
+
+        ci_ok, ci_detail = _wait_for_pr_checks(
+            repo,
+            pr_number,
+            gh_env=gh_env,
+            expect_checks=expect_checks or did_update_branch,
+        )
+        if not ci_ok:
+            return approved, False, approval_note, ci_detail
+
+        rc_rev, out_rev, err_rev = run_command(
+            ["gh", "pr", "review", str(pr_number), "--repo", repo, "--approve", "--body", audit_body],
+            env=gh_env,
+        )
+        if rc_rev == 0:
+            approved = True
+        else:
+            combined_err = f"{err_rev}\n{out_rev}".lower()
+            if (
+                "can_approve_pull_request_reviews" in combined_err
+                or "not permitted to approve pull requests" in combined_err
+                or "403" in combined_err
+            ):
+                if approval_note is None:
+                    approval_note = (
+                        "GitHub Actions token lacks `can_approve_pull_request_reviews`; posted full audit comment."
+                    )
+                    comment_with_note = f"{audit_body}\n\n> {approval_note}"
+                    run_command(
+                        ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", comment_with_note],
+                        env=gh_env,
+                    )
+            else:
+                return approved, False, approval_note, f"PR approval failed: {err_rev or out_rev}"
+
+        rc_merge, out_merge, err_merge = run_command(
+            ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"],
             env=gh_env,
             timeout=60.0,
         )
-        if rc_upd != 0:
-            return False, False, None, f"Failed to update BEHIND branch: {err_upd}"
+        if rc_merge == 0:
+            return approved, True, approval_note, None
 
-    ci_ok, ci_detail = _wait_for_pr_checks(repo, pr_number, gh_env=gh_env)
-    if not ci_ok:
-        return False, False, None, ci_detail
+        combined_merge = f"{err_merge}\n{out_merge}".lower()
+        if "already merged" in combined_merge or "pull request is closed" in combined_merge:
+            try:
+                post_meta = _gh_json(
+                    ["pr", "view", str(pr_number), "--repo", repo, "--json", "state"],
+                    gh_env=gh_env,
+                )
+            except Exception:
+                post_meta = None
+            if isinstance(post_meta, Mapping) and str(post_meta.get("state", "")).upper() == "MERGED":
+                return approved, True, approval_note, None
 
-    approved = False
-    approval_note: str | None = None
-    rc_rev, out_rev, err_rev = run_command(
-        ["gh", "pr", "review", str(pr_number), "--repo", repo, "--approve", "--body", audit_body],
-        env=gh_env,
-    )
-    if rc_rev == 0:
-        approved = True
-    else:
-        combined_err = f"{err_rev}\n{out_rev}".lower()
-        if (
-            "can_approve_pull_request_reviews" in combined_err
-            or "not permitted to approve pull requests" in combined_err
-            or "403" in combined_err
-        ):
-            approval_note = "GitHub Actions token lacks `can_approve_pull_request_reviews`; posted full audit comment."
-            comment_with_note = f"{audit_body}\n\n> {approval_note}"
-            run_command(
-                ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", comment_with_note],
-                env=gh_env,
-            )
-        else:
-            return False, False, None, f"PR approval failed: {err_rev or out_rev}"
+        retryable_markers = (
+            "out of date",
+            "out-of-date",
+            "behind",
+            "base branch was modified",
+            "head branch was modified",
+            "not mergeable",
+            "try again",
+        )
+        if attempt < max_attempts and any(marker in combined_merge for marker in retryable_markers):
+            time.sleep(min(10.0, 2.0 * attempt))
+            continue
 
-    rc_merge, out_merge, err_merge = run_command(
-        ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"],
-        env=gh_env,
-        timeout=60.0,
-    )
-    if rc_merge != 0:
         return approved, False, approval_note, f"PR squash merge failed: {err_merge or out_merge}"
 
-    return approved, True, approval_note, None
+    return approved, False, approval_note, "PR squash merge failed after maximum retries"
 
 
 def _create_isolated_worktree(repo_dir: Path, wt_path: Path, ref: str, branch_name: str | None = None) -> None:
@@ -1782,19 +1959,52 @@ def _find_matching_dependabot_pr(
     issue_number: int,
     update: DependencyUpdate,
     candidate_prs: Sequence[Mapping[str, object]],
+    *,
+    expected_repo: str | None = None,
 ) -> Mapping[str, object] | None:
-    issue_ref = f"#{issue_number}"
+    expected_owner = validate_repo(expected_repo).split("/")[0].lower() if expected_repo else None
+    issue_ref_re = re.compile(rf"(?<!\d)#{issue_number}(?!\d)")
+    expected_branch = f"fix/dependabot-issue-{issue_number}"
     pkg_lower = update.package.lower()
+    trusted_branch_authors = _TRUSTED_BOT_LOGINS | {"github-actions[bot]", "app/github-actions"}
+    if expected_owner:
+        trusted_branch_authors = trusted_branch_authors | {expected_owner}
+
     for pr in candidate_prs:
         if not isinstance(pr, Mapping):
             continue
+        if str(pr.get("state", "")).upper() == "CLOSED":
+            continue
+        if "isCrossRepository" in pr and pr["isCrossRepository"] is not None:
+            if pr["isCrossRepository"] is not False:
+                continue
+        head_owner = pr.get("headRepositoryOwner")
+        head_login: str | None = None
+        if head_owner is not None:
+            head_login = head_owner.get("login") if isinstance(head_owner, Mapping) else None
+            if expected_owner is not None and (not isinstance(head_login, str) or head_login.lower() != expected_owner):
+                continue
+
         author = pr.get("author")
         login = author.get("login") if isinstance(author, Mapping) else None
+        login_lower = login.lower() if isinstance(login, str) else None
+
+        if pr.get("headRefName") == expected_branch:
+            same_owner_verified = (
+                expected_owner is not None
+                and pr.get("isCrossRepository") is False
+                and isinstance(head_login, str)
+                and head_login.lower() == expected_owner
+            )
+            if same_owner_verified or (login_lower is not None and login_lower in trusted_branch_authors):
+                return pr
+            continue
+
         if login not in _TRUSTED_BOT_LOGINS:
             continue
         title = str(pr.get("title", ""))
         body = str(pr.get("body", ""))
-        if issue_ref in body or issue_ref in title:
+        if issue_ref_re.search(body) or issue_ref_re.search(title):
             return pr
         if pkg_lower and pkg_lower in title.lower():
             if not update.to_version or update.to_version.lower() in title.lower():
@@ -1834,12 +2044,18 @@ def _apply_deterministic_issue_update(
             return False, "Missing worker/pyproject.toml"
         if target:
             text = pyproject.read_text(encoding="utf-8")
+            pkg_pattern = "[-_]".join(re.escape(part) for part in re.split(r"[-_]", pkg))
             pattern = re.compile(
-                rf'("{re.escape(pkg)}(?:\[[^\]]+\])?)(?:>=|==|~=|>|<)[^"]+"',
+                rf'(?P<prefix>(?P<quote>["\']){pkg_pattern}(?:\[[^\]]+\])?\s*)'
+                r"(?:>=|==|~=|>|<)\s*(?:(?!(?P=quote))[^,;])+"
+                r"(?P<suffix>\s*[,;](?:(?!(?P=quote)).)+)?(?P=quote)",
                 re.IGNORECASE,
             )
             clean_ver = target.lstrip("vV=<>~^!")
-            updated_text, count = pattern.subn(rf'\1>={clean_ver}"', text)
+            updated_text, count = pattern.subn(
+                lambda m: f"{m.group('prefix')}>={clean_ver}{m.group('suffix') or ''}{m.group('quote')}",
+                text,
+            )
             if count > 0:
                 pyproject.write_text(updated_text, encoding="utf-8")
         uv_bin = shutil.which("uv")
@@ -1869,14 +2085,43 @@ def _apply_deterministic_issue_update(
             action_repo = f"{parts[0]}/{parts[1]}"
             try:
                 validate_repo(action_repo)
+                checked_target = validate_git_ref(target)
                 ref_data = _gh_json(
-                    ["api", f"repos/{action_repo}/git/ref/tags/{validate_git_ref(target)}"],
+                    ["api", f"repos/{action_repo}/git/ref/tags/{checked_target}"],
                     gh_env=gh_env,
                 )
             except Exception as exc:
                 return False, f"Failed to resolve 40-char SHA for {pkg}@{target}: {exc}"
             obj = ref_data.get("object") if isinstance(ref_data, Mapping) else None
+            obj_type = obj.get("type") if isinstance(obj, Mapping) else None
             sha = obj.get("sha") if isinstance(obj, Mapping) else None
+            if obj_type == "tag" and isinstance(sha, str) and _FULL_SHA_RE.fullmatch(sha):
+                commit_sha: str | None = None
+                try:
+                    tag_data = _gh_json(
+                        ["api", f"repos/{action_repo}/git/tags/{sha}"],
+                        gh_env=gh_env,
+                    )
+                    tag_obj = tag_data.get("object") if isinstance(tag_data, Mapping) else None
+                    if (
+                        isinstance(tag_obj, Mapping)
+                        and tag_obj.get("type") in (None, "commit")
+                        and isinstance(tag_obj.get("sha"), str)
+                    ):
+                        commit_sha = tag_obj.get("sha")
+                except Exception:
+                    commit_sha = None
+                if not isinstance(commit_sha, str) or _FULL_SHA_RE.fullmatch(commit_sha) is None:
+                    try:
+                        commit_data = _gh_json(
+                            ["api", f"repos/{action_repo}/commits/{checked_target}"],
+                            gh_env=gh_env,
+                        )
+                        if isinstance(commit_data, Mapping) and isinstance(commit_data.get("sha"), str):
+                            commit_sha = commit_data.get("sha")
+                    except Exception:
+                        commit_sha = None
+                sha = commit_sha
             if not isinstance(sha, str) or _FULL_SHA_RE.fullmatch(sha) is None:
                 return False, f"Resolved tag {pkg}@{target} did not yield a 40-char SHA"
             target_sha = sha
@@ -1943,8 +2188,18 @@ def _evaluate_and_resolve_single_issue(
     title = str(issue_meta.get("title", ""))
     body = str(issue_meta.get("body", ""))
     update = parse_dependency_update(title, body, ())
+    if update.ecosystem == "unknown" and update.package:
+        inferred = _infer_ecosystem_from_repo(repo_dir, update.package)
+        if inferred != "unknown":
+            update = DependencyUpdate(
+                package=update.package,
+                from_version=update.from_version,
+                to_version=update.to_version,
+                ecosystem=inferred,
+                bump_type=update.bump_type,
+            )
 
-    matched_pr = _find_matching_dependabot_pr(issue_number, update, candidate_prs)
+    matched_pr = _find_matching_dependabot_pr(issue_number, update, candidate_prs, expected_repo=repo)
     if matched_pr is not None:
         pr_num = int(matched_pr["number"])
         pr_state = str(matched_pr.get("state", "")).upper()
@@ -2162,6 +2417,7 @@ def _evaluate_and_resolve_single_issue(
             created_meta if isinstance(created_meta, Mapping) else {},
             pr_body,
             gh_env=gh_env,
+            expect_checks=True,
         )
         if not merged:
             run_command(
@@ -2245,7 +2501,7 @@ def resolve_dependabot_issues_parallel(
             "--limit",
             "100",
             "--json",
-            "number,title,body,author,state,url",
+            "number,title,body,author,state,url,headRefName,isCrossRepository,headRepositoryOwner",
         ],
         gh_env=gh_env,
     )
