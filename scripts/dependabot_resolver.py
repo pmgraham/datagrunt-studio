@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -54,6 +56,15 @@ _CI_POLL_INTERVAL_SECONDS: Final[float] = 10.0
 _CI_MAX_POLL_SECONDS: Final[float] = 600.0
 _MAX_DIFF_CHARS: Final[int] = 25_000
 _MAX_BODY_CHARS: Final[int] = 12_000
+_NEEDS_HUMAN_REVIEW_LABEL: Final[str] = "needs-human-review"
+_NEEDS_HUMAN_REVIEW_COLOR: Final[str] = "d93f0b"
+_NEEDS_HUMAN_REVIEW_DESC: Final[str] = "Automated Dependabot resolver blocked this item and requires human review"
+
+_PORT_LOCK = threading.Lock()
+_RECENT_PORTS: set[int] = set()
+_LABEL_LOCK = threading.Lock()
+_ENSURED_LABELS: set[tuple[str, str]] = set()
+_GIT_REPO_LOCK = threading.Lock()
 
 _SCRUBBED_ENV_VARS: Final[tuple[str, ...]] = (
     "SITE_TOKEN",
@@ -1198,9 +1209,21 @@ def parse_pytest_verbose(stdout: str) -> tuple[tuple[str, ...], tuple[str, ...],
 
 
 def _allocate_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    with _PORT_LOCK:
+        if len(_RECENT_PORTS) > 128:
+            _RECENT_PORTS.clear()
+        for _ in range(32):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = int(sock.getsockname()[1])
+            if port not in _RECENT_PORTS:
+                _RECENT_PORTS.add(port)
+                return port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        _RECENT_PORTS.add(port)
+        return port
 
 
 def _clean_uv_env() -> dict[str, str]:
@@ -1247,6 +1270,14 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
     if rc_sha != 0 or not commit_sha:
         commit_sha = "unknown"
 
+    # Ensure worker/.venv exists BEFORE running Go tests so
+    # TestSupervisorStartsRealPythonWorkerAndShutsDownCleanly executes instead of skipping.
+    worker_dir = resolved_repo / "worker"
+    pytest_bin: Path | None = None
+    ruff_bin: Path | None = None
+    if worker_dir.is_dir():
+        pytest_bin, ruff_bin = _ensure_worker_venv(worker_dir, errors)
+
     go_bin = shutil.which("go")
     if go_bin is None:
         go_vet_ok = False
@@ -1275,7 +1306,6 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
         if rc_go_test != 0 and not go_failed:
             errors.append(f"go test failed (exit {rc_go_test}): {err_go_test or out_go_test[-500:]}")
 
-    worker_dir = resolved_repo / "worker"
     py_passed: tuple[str, ...] = ()
     py_failed: tuple[str, ...] = ()
     py_skipped: tuple[str, ...] = ()
@@ -1284,7 +1314,6 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
     if not worker_dir.is_dir():
         errors.append(f"Missing worker directory: {worker_dir}")
     else:
-        pytest_bin, ruff_bin = _ensure_worker_venv(worker_dir, errors)
         if pytest_bin is None:
             errors.append("pytest binary not found")
         else:
@@ -1365,6 +1394,19 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
         smoke_ok=smoke_ok,
         errors=tuple(errors),
     )
+
+
+def _capture_before_after_snapshots(
+    before_dir: Path,
+    after_dir: Path,
+    *,
+    run_smoke: bool = True,
+) -> tuple[VerificationSnapshot, VerificationSnapshot]:
+    """Capture before and after VerificationSnapshots concurrently in isolated worktrees."""
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        before_fut = executor.submit(capture_snapshot, before_dir, "before", run_smoke=run_smoke)
+        after_fut = executor.submit(capture_snapshot, after_dir, "after", run_smoke=run_smoke)
+        return before_fut.result(), after_fut.result()
 
 
 def compare_before_after_snapshots(
@@ -1488,9 +1530,101 @@ def _format_audit_comment(
     return "\n".join(lines)
 
 
+def _has_label(item: Mapping[str, object], target_label: str) -> bool:
+    """Return True when a PR or issue metadata mapping carries target_label (case-insensitive)."""
+    if not isinstance(item, Mapping):
+        return False
+    target = target_label.strip().lower()
+    if not target:
+        return False
+    raw_labels = item.get("labels", ())
+    if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes)):
+        for entry in raw_labels:
+            if isinstance(entry, Mapping):
+                name = entry.get("name")
+                if isinstance(name, str) and name.strip().lower() == target:
+                    return True
+            elif isinstance(entry, str) and entry.strip().lower() == target:
+                return True
+    return False
+
+
+def _ensure_label(
+    repo: str,
+    name: str,
+    color: str,
+    description: str,
+    *,
+    gh_env: Mapping[str, str],
+) -> None:
+    """Best-effort creation/update of a repository label, cached per (repo, label)."""
+    key = (repo, name.strip().lower())
+    with _LABEL_LOCK:
+        if key in _ENSURED_LABELS:
+            return
+        run_command(
+            [
+                "gh",
+                "label",
+                "create",
+                name,
+                "--repo",
+                repo,
+                "--color",
+                color,
+                "--description",
+                description,
+                "--force",
+            ],
+            env=gh_env,
+        )
+        _ENSURED_LABELS.add(key)
+
+
+def _remove_label_best_effort(
+    repo: str,
+    kind: str,
+    number: int,
+    label: str,
+    *,
+    gh_env: Mapping[str, str],
+) -> None:
+    """Best-effort removal of a label from a PR or issue."""
+    subcmd = "pr" if kind == "pr" else "issue"
+    run_command(
+        ["gh", subcmd, "edit", str(number), "--repo", repo, "--remove-label", label],
+        env=gh_env,
+    )
+
+
 def _post_pr_block(repo: str, pr_number: int, comment_body: str, *, gh_env: Mapping[str, str]) -> None:
     run_command(["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", comment_body], env=gh_env)
-    run_command(["gh", "pr", "edit", str(pr_number), "--repo", repo, "--add-label", "needs-human-review"], env=gh_env)
+    _ensure_label(
+        repo,
+        _NEEDS_HUMAN_REVIEW_LABEL,
+        _NEEDS_HUMAN_REVIEW_COLOR,
+        _NEEDS_HUMAN_REVIEW_DESC,
+        gh_env=gh_env,
+    )
+    run_command(
+        ["gh", "pr", "edit", str(pr_number), "--repo", repo, "--add-label", _NEEDS_HUMAN_REVIEW_LABEL],
+        env=gh_env,
+    )
+
+
+def _post_issue_block(repo: str, issue_number: int, comment_body: str, *, gh_env: Mapping[str, str]) -> None:
+    run_command(["gh", "issue", "comment", str(issue_number), "--repo", repo, "--body", comment_body], env=gh_env)
+    _ensure_label(
+        repo,
+        _NEEDS_HUMAN_REVIEW_LABEL,
+        _NEEDS_HUMAN_REVIEW_COLOR,
+        _NEEDS_HUMAN_REVIEW_DESC,
+        gh_env=gh_env,
+    )
+    run_command(
+        ["gh", "issue", "edit", str(issue_number), "--repo", repo, "--add-label", _NEEDS_HUMAN_REVIEW_LABEL],
+        env=gh_env,
+    )
 
 
 def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> tuple[str, str]:
@@ -1559,6 +1693,228 @@ def _wait_for_pr_checks(
         time.sleep(_CI_POLL_INTERVAL_SECONDS)
 
 
+def _dispatch_ci_workflow(repo: str, head_branch: str, *, gh_env: Mapping[str, str]) -> tuple[bool, str]:
+    """Dispatch ci.yml via workflow_dispatch on head_branch as a fallback trigger."""
+    checked_repo = validate_repo(repo)
+    checked_branch = validate_git_ref(head_branch)
+    rc, out, err = run_command(
+        ["gh", "workflow", "run", "ci.yml", "--repo", checked_repo, "--ref", checked_branch],
+        env=gh_env,
+        timeout=30.0,
+    )
+    if rc == 0:
+        return True, f"Dispatched ci.yml on {checked_branch}"
+    return False, err or out or f"Failed to dispatch ci.yml on {checked_branch}"
+
+
+def _wait_for_dispatched_ci_run(
+    repo: str,
+    head_branch: str,
+    *,
+    head_oid: str = "",
+    gh_env: Mapping[str, str],
+    max_wait_seconds: float = _CI_MAX_POLL_SECONDS,
+    exclude_run_ids: frozenset[int] = frozenset(),
+) -> tuple[bool, str]:
+    """Poll a workflow_dispatch run of ci.yml on head_branch until completion, ignoring stale PR check runs."""
+    checked_repo = validate_repo(repo)
+    checked_branch = validate_git_ref(head_branch)
+    start = time.monotonic()
+    deadline = start + max_wait_seconds
+    appear_deadline = start + min(90.0, max_wait_seconds)
+
+    def _run_sort_key(item: tuple[int, Mapping[str, object]]) -> tuple[str, int, int]:
+        idx, run = item
+        created = str(run.get("createdAt") or "")
+        raw_id = run.get("databaseId")
+        run_id = raw_id if isinstance(raw_id, int) else 0
+        return (created, run_id, -idx)
+
+    while True:
+        rc, out, err = run_command(
+            [
+                "gh",
+                "run",
+                "list",
+                "--repo",
+                checked_repo,
+                "--branch",
+                checked_branch,
+                "--workflow",
+                "ci.yml",
+                "--event",
+                "workflow_dispatch",
+                "--limit",
+                "5",
+                "--json",
+                "databaseId,headSha,status,conclusion,createdAt",
+            ],
+            env=gh_env,
+            timeout=30.0,
+        )
+        matched_run: Mapping[str, object] | None = None
+        if rc == 0:
+            try:
+                runs = json.loads(out or "[]")
+            except json.JSONDecodeError:
+                runs = []
+            if isinstance(runs, list):
+                candidates = [r for r in runs if isinstance(r, Mapping)]
+                if exclude_run_ids:
+                    filtered_candidates: list[Mapping[str, object]] = []
+                    for r in candidates:
+                        raw_id = r.get("databaseId")
+                        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id in exclude_run_ids:
+                            continue
+                        filtered_candidates.append(r)
+                    candidates = filtered_candidates
+                if head_oid:
+                    candidates = [r for r in candidates if str(r.get("headSha") or "").strip() == head_oid]
+                if candidates:
+                    matched_run = max(enumerate(candidates), key=_run_sort_key)[1]
+
+        if matched_run is not None:
+            run_id = matched_run.get("databaseId", "?")
+            status = str(matched_run.get("status") or "").strip().lower()
+            conclusion = str(matched_run.get("conclusion") or "").strip().lower()
+            if status == "completed":
+                if conclusion == "success":
+                    return True, f"Dispatched ci.yml run {run_id} passing"
+                return False, f"Dispatched ci.yml run {run_id} failed with conclusion '{conclusion or 'unknown'}'"
+            now = time.monotonic()
+            if now >= deadline:
+                return False, f"Timed out waiting for dispatched ci.yml run {run_id} (status={status or 'unknown'})"
+            time.sleep(min(_CI_POLL_INTERVAL_SECONDS, max(0.0, deadline - now)))
+            continue
+
+        now = time.monotonic()
+        if now >= appear_deadline or now >= deadline:
+            if rc != 0:
+                return False, f"Dispatched ci.yml run did not appear ({err or out})"
+            return False, "Dispatched ci.yml run did not appear"
+        time.sleep(min(_CI_POLL_INTERVAL_SECONDS, max(0.0, deadline - now)))
+
+
+def _list_existing_dispatched_run_ids(
+    repo: str,
+    head_branch: str,
+    *,
+    gh_env: Mapping[str, str],
+) -> frozenset[int]:
+    """Best-effort query of existing workflow_dispatch ci.yml databaseIds on head_branch."""
+    checked_repo = validate_repo(repo)
+    checked_branch = validate_git_ref(head_branch)
+    rc, out, _ = run_command(
+        [
+            "gh",
+            "run",
+            "list",
+            "--repo",
+            checked_repo,
+            "--branch",
+            checked_branch,
+            "--workflow",
+            "ci.yml",
+            "--event",
+            "workflow_dispatch",
+            "--limit",
+            "10",
+            "--json",
+            "databaseId",
+        ],
+        env=gh_env,
+        timeout=30.0,
+    )
+    if rc != 0 or not out:
+        return frozenset()
+    try:
+        runs = json.loads(out)
+    except json.JSONDecodeError:
+        return frozenset()
+    if not isinstance(runs, list):
+        return frozenset()
+    run_ids: set[int] = set()
+    for entry in runs:
+        if isinstance(entry, Mapping):
+            raw_id = entry.get("databaseId")
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                run_ids.add(raw_id)
+    return frozenset(run_ids)
+
+
+def _wait_for_pr_checks_with_dispatch(
+    repo: str,
+    pr_number: int,
+    *,
+    gh_env: Mapping[str, str],
+    expect_checks: bool = False,
+    head_branch: str | None = None,
+    head_oid: str = "",
+    max_wait_seconds: float = _CI_MAX_POLL_SECONDS,
+    allow_fail_dispatch: bool = True,
+) -> tuple[bool, str]:
+    """Wait for PR checks, falling back to a single workflow_dispatch when missing or transiently failing."""
+    if expect_checks and head_branch:
+        status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
+        if status == "pass":
+            return True, detail
+        if status == "fail":
+            return False, detail
+        if status in {"no_checks", "empty"}:
+            time.sleep(_CI_POLL_INTERVAL_SECONDS)
+            status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
+            if status == "pass":
+                return True, detail
+            if status == "fail":
+                return False, detail
+            if status in {"no_checks", "empty"}:
+                dispatched, dispatch_detail = _dispatch_ci_workflow(repo, head_branch, gh_env=gh_env)
+                if not dispatched:
+                    return False, f"CI checks missing and dispatch failed: {dispatch_detail}"
+                ok, wait_detail = _wait_for_pr_checks(
+                    repo,
+                    pr_number,
+                    gh_env=gh_env,
+                    max_wait_seconds=max_wait_seconds,
+                    expect_checks=True,
+                    empty_grace_seconds=90.0,
+                )
+                if ok and wait_detail == "No CI checks reported after grace period":
+                    return False, "Dispatched ci.yml but no CI checks appeared within grace period"
+                return ok, wait_detail
+        return _wait_for_pr_checks(
+            repo,
+            pr_number,
+            gh_env=gh_env,
+            max_wait_seconds=max_wait_seconds,
+            expect_checks=True,
+            empty_grace_seconds=90.0,
+        )
+
+    ok, detail = _wait_for_pr_checks(
+        repo,
+        pr_number,
+        gh_env=gh_env,
+        max_wait_seconds=max_wait_seconds,
+        expect_checks=expect_checks,
+    )
+    if not ok and not expect_checks and allow_fail_dispatch and head_branch and detail.startswith("Failing CI checks:"):
+        exclude_run_ids = _list_existing_dispatched_run_ids(repo, head_branch, gh_env=gh_env)
+        dispatched, dispatch_detail = _dispatch_ci_workflow(repo, head_branch, gh_env=gh_env)
+        if not dispatched:
+            return False, f"{detail} ({dispatch_detail})"
+        time.sleep(_CI_POLL_INTERVAL_SECONDS)
+        return _wait_for_dispatched_ci_run(
+            repo,
+            head_branch,
+            head_oid=head_oid,
+            gh_env=gh_env,
+            max_wait_seconds=max_wait_seconds,
+            exclude_run_ids=exclude_run_ids,
+        )
+    return ok, detail
+
+
 def _approve_and_merge_pr(
     repo: str,
     pr_number: int,
@@ -1567,6 +1923,9 @@ def _approve_and_merge_pr(
     *,
     gh_env: Mapping[str, str],
     expect_checks: bool = False,
+    head_branch: str | None = None,
+    max_attempts: int = 10,
+    max_total_seconds: float = 900.0,
 ) -> tuple[bool, bool, str | None, str | None]:
     """Ensure branch up to date + CI passing, approve (with 403 fallback), and squash-merge.
 
@@ -1575,9 +1934,11 @@ def _approve_and_merge_pr(
     if str(pr_meta.get("state", "")).upper() == "MERGED":
         return False, True, "Already merged", None
 
-    max_attempts = 4
+    start = time.monotonic()
     approved = False
     approval_note: str | None = None
+    require_checks = expect_checks
+    allow_fail_dispatch = True
 
     for attempt in range(1, max_attempts + 1):
         if attempt == 1:
@@ -1585,7 +1946,15 @@ def _approve_and_merge_pr(
         else:
             try:
                 refreshed_meta = _gh_json(
-                    ["pr", "view", str(pr_number), "--repo", repo, "--json", "mergeStateStatus,state,mergeable"],
+                    [
+                        "pr",
+                        "view",
+                        str(pr_number),
+                        "--repo",
+                        repo,
+                        "--json",
+                        "mergeStateStatus,state,mergeable,headRefName,headRefOid",
+                    ],
                     gh_env=gh_env,
                 )
             except Exception as exc:
@@ -1597,7 +1966,56 @@ def _approve_and_merge_pr(
                 return approved, True, approval_note, None
 
         merge_state = str(current_meta.get("mergeStateStatus", "")).upper()
+        effective_head_branch = head_branch or (
+            str(current_meta.get("headRefName") or pr_meta.get("headRefName") or "").strip() or None
+        )
+        head_oid = str(current_meta.get("headRefOid") or pr_meta.get("headRefOid") or "").strip()
+
+        if merge_state == "UNKNOWN" and attempt < max_attempts and (time.monotonic() - start) < max_total_seconds:
+            time.sleep(2.0)
+            continue
+
+        if merge_state == "DIRTY" and is_trusted_dependabot_pr(pr_meta, repo)[0] and head_oid:
+            marker = f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
+            try:
+                comments_raw = _gh_json(
+                    ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
+                    gh_env=gh_env,
+                )
+            except Exception as exc:
+                if attempt < max_attempts and (time.monotonic() - start) < max_total_seconds:
+                    time.sleep(2.0)
+                    continue
+                return approved, False, approval_note, f"Failed to inspect PR comments before rebase: {exc}"
+            comment_items: list[Mapping[str, object]] = []
+            if isinstance(comments_raw, list):
+                for entry in comments_raw:
+                    if isinstance(entry, list):
+                        comment_items.extend(item for item in entry if isinstance(item, Mapping))
+                    elif isinstance(entry, Mapping):
+                        comment_items.append(entry)
+            already_requested = any(marker in str(item.get("body", "")) for item in comment_items)
+            if not already_requested:
+                rc_c, out_c, err_c = run_command(
+                    [
+                        "gh",
+                        "pr",
+                        "comment",
+                        str(pr_number),
+                        "--repo",
+                        repo,
+                        "--body",
+                        f"@dependabot rebase\n\n{marker}",
+                    ],
+                    env=gh_env,
+                )
+                if rc_c != 0:
+                    return approved, False, approval_note, f"Failed to request @dependabot rebase: {err_c or out_c}"
+                return approved, False, "Requested @dependabot rebase for merge conflict", "REBASED"
+            return approved, False, approval_note, "Merge conflict (DIRTY) persists after @dependabot rebase"
+
         did_update_branch = False
+
         if merge_state == "BEHIND":
             rc_upd, out_upd, err_upd = run_command(
                 ["gh", "pr", "update-branch", str(pr_number), "--repo", repo],
@@ -1611,12 +2029,48 @@ def _approve_and_merge_pr(
             else:
                 did_update_branch = True
 
-        ci_ok, ci_detail = _wait_for_pr_checks(
+        expected_head_oid = head_oid
+        if did_update_branch and head_oid:
+            oid_deadline = time.monotonic() + 15.0
+            while True:
+                try:
+                    oid_meta = _gh_json(
+                        ["pr", "view", str(pr_number), "--repo", repo, "--json", "headRefOid"],
+                        gh_env=gh_env,
+                    )
+                except Exception:
+                    oid_meta = None
+                if isinstance(oid_meta, Mapping):
+                    new_head_oid = str(oid_meta.get("headRefOid") or "").strip()
+                    if new_head_oid and new_head_oid != head_oid:
+                        expected_head_oid = new_head_oid
+                        break
+                now = time.monotonic()
+                if now >= oid_deadline:
+                    break
+                time.sleep(min(3.0, oid_deadline - now))
+
+        if did_update_branch:
+            require_checks = True
+
+        wait_kwargs: dict[str, object] = {
+            "gh_env": gh_env,
+            "expect_checks": require_checks,
+            "head_branch": effective_head_branch,
+            "head_oid": expected_head_oid,
+        }
+        sig_params = inspect.signature(_wait_for_pr_checks_with_dispatch).parameters
+        if "allow_fail_dispatch" in sig_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        ):
+            wait_kwargs["allow_fail_dispatch"] = allow_fail_dispatch
+        ci_ok, ci_detail = _wait_for_pr_checks_with_dispatch(
             repo,
             pr_number,
-            gh_env=gh_env,
-            expect_checks=expect_checks or did_update_branch,
+            **wait_kwargs,  # type: ignore[arg-type]
         )
+        if not require_checks:
+            allow_fail_dispatch = False
         if not ci_ok:
             return approved, False, approval_note, ci_detail
 
@@ -1673,9 +2127,17 @@ def _approve_and_merge_pr(
             "head branch was modified",
             "not mergeable",
             "try again",
+            "required status check",
+            "is expected",
+            "waiting for status",
+            "mergeability",
         )
-        if attempt < max_attempts and any(marker in combined_merge for marker in retryable_markers):
-            time.sleep(min(10.0, 2.0 * attempt))
+        if (
+            attempt < max_attempts
+            and (time.monotonic() - start) < max_total_seconds
+            and any(marker in combined_merge for marker in retryable_markers)
+        ):
+            time.sleep(min(12.0, 2.0 * attempt) + random.uniform(0.5, 2.5))
             continue
 
         return approved, False, approval_note, f"PR squash merge failed: {err_merge or out_merge}"
@@ -1772,33 +2234,40 @@ def _evaluate_and_resolve_single_pr(
         before_wt = tmp_path / "before"
         after_wt = tmp_path / "after"
 
-        rc_fetch_base, _, err_fb = run_command(
-            ["git", "fetch", "origin", base_ref],
-            cwd=repo_dir,
-            timeout=60.0,
-            env=gh_env,
-        )
-        base_target = "FETCH_HEAD" if rc_fetch_base == 0 else base_ref
-
-        rc_fetch_pr, _, err_fp = run_command(
-            ["git", "fetch", "origin", f"refs/pull/{pr_number}/head"],
-            cwd=repo_dir,
-            timeout=60.0,
-            env=gh_env,
-        )
-        if rc_fetch_pr != 0:
-            raise RuntimeError(f"Failed to fetch PR #{pr_number} head: {err_fp or err_fb}")
-
-        rc_pr_sha, pr_head_sha, err_ps = run_command(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir)
-        if rc_pr_sha != 0 or not pr_head_sha:
-            raise RuntimeError(f"Failed to resolve PR head SHA: {err_ps}")
-
         try:
-            _create_isolated_worktree(repo_dir, before_wt, base_target)
-            _create_isolated_worktree(repo_dir, after_wt, pr_head_sha)
+            with _GIT_REPO_LOCK:
+                rc_fetch_base, _, err_fb = run_command(
+                    ["git", "fetch", "origin", base_ref],
+                    cwd=repo_dir,
+                    timeout=60.0,
+                    env=gh_env,
+                )
+                if rc_fetch_base == 0:
+                    rc_base_sha, base_sha, err_bs = run_command(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir)
+                    if rc_base_sha != 0 or not base_sha:
+                        rc_base_sha, base_sha, err_bs = run_command(["git", "rev-parse", base_ref], cwd=repo_dir)
+                else:
+                    rc_base_sha, base_sha, err_bs = run_command(["git", "rev-parse", base_ref], cwd=repo_dir)
+                if rc_base_sha != 0 or not base_sha:
+                    raise RuntimeError(f"Failed to resolve base ref {base_ref}: {err_bs or err_fb}")
 
-            before_snap = capture_snapshot(before_wt, "before", run_smoke=True)
-            after_snap = capture_snapshot(after_wt, "after", run_smoke=True)
+                rc_fetch_pr, _, err_fp = run_command(
+                    ["git", "fetch", "origin", f"refs/pull/{pr_number}/head"],
+                    cwd=repo_dir,
+                    timeout=60.0,
+                    env=gh_env,
+                )
+                if rc_fetch_pr != 0:
+                    raise RuntimeError(f"Failed to fetch PR #{pr_number} head: {err_fp or err_fb}")
+
+                rc_pr_sha, pr_head_sha, err_ps = run_command(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir)
+                if rc_pr_sha != 0 or not pr_head_sha:
+                    raise RuntimeError(f"Failed to resolve PR head SHA: {err_ps}")
+
+                _create_isolated_worktree(repo_dir, before_wt, base_sha)
+                _create_isolated_worktree(repo_dir, after_wt, pr_head_sha)
+
+            before_snap, after_snap = _capture_before_after_snapshots(before_wt, after_wt, run_smoke=True)
             loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
 
             _, diff_text, _ = run_command(
@@ -1808,8 +2277,9 @@ def _evaluate_and_resolve_single_pr(
             )
             breaking_report = detect_breaking_changes(update, body, diff_text, after_wt, use_ai=use_ai)
         finally:
-            _remove_worktree(repo_dir, before_wt)
-            _remove_worktree(repo_dir, after_wt)
+            with _GIT_REPO_LOCK:
+                _remove_worktree(repo_dir, before_wt)
+                _remove_worktree(repo_dir, after_wt)
 
     if loss_report.has_functional_loss or breaking_report.has_breaking_changes:
         comment = _format_audit_comment(
@@ -1862,14 +2332,33 @@ def _evaluate_and_resolve_single_pr(
     with merge_lock:
         # Refresh mergeStateStatus under lock right before merge
         refreshed = _gh_json(
-            ["pr", "view", str(pr_number), "--repo", repo, "--json", "mergeStateStatus,headRefOid"],
+            ["pr", "view", str(pr_number), "--repo", repo, "--json", "state,mergeStateStatus,headRefName,headRefOid"],
             gh_env=gh_env,
         )
-        latest_meta = refreshed if isinstance(refreshed, Mapping) else pr_meta_raw
+        latest_meta: Mapping[str, object] = (
+            {**pr_meta_raw, **refreshed} if isinstance(refreshed, Mapping) else pr_meta_raw
+        )
+        head_branch = str(latest_meta.get("headRefName") or "").strip() or None
         approved, merged, approval_note, merge_err = _approve_and_merge_pr(
-            repo, pr_number, latest_meta, audit_body, gh_env=gh_env
+            repo,
+            pr_number,
+            latest_meta,
+            audit_body,
+            gh_env=gh_env,
+            head_branch=head_branch,
         )
         if not merged:
+            if merge_err == "REBASED":
+                return ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="rebased",
+                    approved=approved,
+                    merged=False,
+                    closed=False,
+                    summary="Requested @dependabot rebase due to merge conflict",
+                    details={"approval_note": approval_note, "update": asdict(update)},
+                )
             err_comment = f"{audit_body}\n\n**Merge Blocked:** {merge_err}"
             _post_pr_block(repo, pr_number, err_comment, gh_env=gh_env)
             return ResolutionResult(
@@ -1882,6 +2371,9 @@ def _evaluate_and_resolve_single_pr(
                 summary=merge_err or "Merge failed",
                 details={"approval_note": approval_note, "update": asdict(update)},
             )
+
+        if _has_label(pr_meta_raw, _NEEDS_HUMAN_REVIEW_LABEL) or _has_label(latest_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+            _remove_label_best_effort(repo, "pr", pr_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
 
     return ResolutionResult(
         kind="pr",
@@ -1909,6 +2401,7 @@ def resolve_dependabot_prs_parallel(
     dry_run: bool = False,
     use_ai: bool = False,
     merge_lock: threading.Lock | None = None,
+    gh_env: Mapping[str, str] | None = None,
 ) -> list[ResolutionResult]:
     """Evaluate and resolve trusted Dependabot PRs in parallel using isolated git worktrees."""
     checked_repo = validate_repo(repo)
@@ -1918,7 +2411,7 @@ def resolve_dependabot_prs_parallel(
 
     resolved_repo_dir = Path(repo_dir).resolve()
     lock = merge_lock if merge_lock is not None else threading.Lock()
-    gh_env = _capture_gh_env()
+    effective_gh_env = dict(gh_env) if gh_env is not None else _capture_gh_env()
     workers = max(1, min(max_workers, len(checked_prs)))
 
     results_by_pr: dict[int, ResolutionResult] = {}
@@ -1932,7 +2425,7 @@ def resolve_dependabot_prs_parallel(
                 dry_run=dry_run,
                 use_ai=use_ai,
                 merge_lock=lock,
-                gh_env=gh_env,
+                gh_env=effective_gh_env,
             ): pr_num
             for pr_num in checked_prs
         }
@@ -2023,6 +2516,8 @@ def _apply_deterministic_issue_update(
     target = update.to_version.strip()
     if not pkg:
         return False, "Could not deterministically parse target package from issue"
+    if pkg.startswith("-") or target.startswith("-"):
+        return False, f"Invalid dependency specification (leading dash rejected): {pkg!r} {target!r}"
 
     if update.ecosystem == "gomod":
         go_bin = shutil.which("go")
@@ -2044,7 +2539,7 @@ def _apply_deterministic_issue_update(
             return False, "Missing worker/pyproject.toml"
         if target:
             text = pyproject.read_text(encoding="utf-8")
-            pkg_pattern = "[-_]".join(re.escape(part) for part in re.split(r"[-_]", pkg))
+            pkg_pattern = "[-_.]".join(re.escape(part) for part in re.split(r"[-_.]+", pkg))
             pattern = re.compile(
                 rf'(?P<prefix>(?P<quote>["\']){pkg_pattern}(?:\[[^\]]+\])?\s*)'
                 r"(?:>=|==|~=|>|<)\s*(?:(?!(?P=quote))[^,;])+"
@@ -2154,6 +2649,27 @@ def _apply_deterministic_issue_update(
     return False, f"Unsupported or unknown ecosystem '{update.ecosystem}' for deterministic update"
 
 
+def _get_worktree_changed_files(wt_path: Path) -> list[str]:
+    """Return deduplicated repository-relative POSIX paths of modified, staged, or untracked files."""
+    commands: tuple[list[str], ...] = (
+        ["git", "diff", "--name-only"],
+        ["git", "diff", "--cached", "--name-only"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    )
+    changed: list[str] = []
+    seen: set[str] = set()
+    for cmd in commands:
+        rc, out, err = run_command(cmd, cwd=wt_path)
+        if rc != 0:
+            raise RuntimeError(f"{' '.join(cmd)} failed in {wt_path}: {err or out}")
+        for raw_line in out.splitlines():
+            path = raw_line.strip().replace("\\", "/")
+            if path and path not in seen:
+                seen.add(path)
+                changed.append(path)
+    return changed
+
+
 def _evaluate_and_resolve_single_issue(
     repo: str,
     issue_number: int,
@@ -2171,6 +2687,18 @@ def _evaluate_and_resolve_single_issue(
     )
     if not isinstance(issue_meta, Mapping):
         return ResolutionResult("issue", issue_number, "error", False, False, False, "Invalid issue metadata", {})
+
+    if str(issue_meta.get("state", "")).lower() == "closed":
+        return ResolutionResult(
+            "issue",
+            issue_number,
+            "closed",
+            False,
+            False,
+            True,
+            f"Issue #{issue_number} is already closed",
+            {},
+        )
 
     trusted, trust_reason = is_trusted_dependabot_issue(issue_meta)
     if not trusted:
@@ -2219,6 +2747,8 @@ def _evaluate_and_resolve_single_issue(
                     ],
                     env=gh_env,
                 )
+                if _has_label(issue_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+                    _remove_label_best_effort(repo, "issue", issue_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
             return ResolutionResult(
                 kind="issue",
                 number=issue_number,
@@ -2260,28 +2790,32 @@ def _evaluate_and_resolve_single_issue(
         before_wt = tmp_path / "before"
         after_wt = tmp_path / "after"
 
-        rc_fetch, _, _ = run_command(["git", "fetch", "origin", "main"], cwd=repo_dir, timeout=60.0, env=gh_env)
-        base_ref = "FETCH_HEAD" if rc_fetch == 0 else "HEAD"
-
         try:
-            _create_isolated_worktree(repo_dir, before_wt, base_ref)
-            _create_isolated_worktree(repo_dir, after_wt, base_ref, branch_name=branch_name)
+            with _GIT_REPO_LOCK:
+                rc_fetch, _, _ = run_command(["git", "fetch", "origin", "main"], cwd=repo_dir, timeout=60.0, env=gh_env)
+                base_sha = ""
+                if rc_fetch == 0:
+                    rc_sha, resolved_sha, _ = run_command(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir)
+                    if rc_sha == 0 and resolved_sha:
+                        base_sha = resolved_sha
+                if not base_sha:
+                    rc_head, resolved_head, _ = run_command(["git", "rev-parse", "HEAD"], cwd=repo_dir)
+                    if rc_head == 0 and resolved_head:
+                        base_sha = resolved_head
+                if not base_sha:
+                    base_sha = "FETCH_HEAD" if rc_fetch == 0 else "HEAD"
+
+                _create_isolated_worktree(repo_dir, before_wt, base_sha)
+                _create_isolated_worktree(repo_dir, after_wt, base_sha, branch_name=branch_name)
 
             applied, apply_msg = _apply_deterministic_issue_update(after_wt, update, repo=repo, gh_env=gh_env)
             if not applied:
                 if not dry_run:
-                    run_command(
-                        [
-                            "gh",
-                            "issue",
-                            "comment",
-                            str(issue_number),
-                            "--repo",
-                            repo,
-                            "--body",
-                            f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n- {apply_msg}",
-                        ],
-                        env=gh_env,
+                    _post_issue_block(
+                        repo,
+                        issue_number,
+                        f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n- {apply_msg}",
+                        gh_env=gh_env,
                     )
                 return ResolutionResult(
                     kind="issue",
@@ -2294,20 +2828,38 @@ def _evaluate_and_resolve_single_issue(
                     details={"update": asdict(update)},
                 )
 
-            _, changed_out, _ = run_command(["git", "status", "--porcelain"], cwd=after_wt)
-            changed_files = [line[3:].strip().split(" -> ")[-1] for line in changed_out.splitlines() if len(line) > 3]
+            changed_files = _get_worktree_changed_files(after_wt)
+            if not changed_files and update.ecosystem == "uv":
+                uv_diag = (
+                    f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n"
+                    f"No tracked files in `worker/pyproject.toml` changed after updating `{update.package}` "
+                    "(transitive dependency or existing constraint already satisfied while `worker/uv.lock` "
+                    "is gitignored)."
+                )
+                if not dry_run:
+                    _post_issue_block(repo, issue_number, uv_diag, gh_env=gh_env)
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="blocked",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=(
+                        f"No tracked files in worker/pyproject.toml changed for {update.package} "
+                        "(transitive dependency or constraint already satisfied while worker/uv.lock is gitignored)"
+                    ),
+                    details={"update": asdict(update), "changed_files": []},
+                )
+
             contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
             if not contained:
                 reason = f"Update touched disallowed paths for {update.ecosystem}: {', '.join(violations)}"
                 if not dry_run:
-                    run_command(
-                        ["gh", "issue", "comment", str(issue_number), "--repo", repo, "--body", reason],
-                        env=gh_env,
-                    )
+                    _post_issue_block(repo, issue_number, reason, gh_env=gh_env)
                 return ResolutionResult("issue", issue_number, "blocked", False, False, False, reason, {})
 
-            before_snap = capture_snapshot(before_wt, "before", run_smoke=True)
-            after_snap = capture_snapshot(after_wt, "after", run_smoke=True)
+            before_snap, after_snap = _capture_before_after_snapshots(before_wt, after_wt, run_smoke=True)
             loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
 
             _, diff_text, _ = run_command(["git", "diff"], cwd=after_wt, timeout=60.0)
@@ -2322,10 +2874,7 @@ def _evaluate_and_resolve_single_issue(
                     breaking_report=breaking_report,
                 )
                 if not dry_run:
-                    run_command(
-                        ["gh", "issue", "comment", str(issue_number), "--repo", repo, "--body", comment],
-                        env=gh_env,
-                    )
+                    _post_issue_block(repo, issue_number, comment, gh_env=gh_env)
                 return ResolutionResult(
                     kind="issue",
                     number=issue_number,
@@ -2356,6 +2905,13 @@ def _evaluate_and_resolve_single_issue(
             rc_cm, _, err_cm = run_command(["git", "commit", "-m", commit_msg], cwd=after_wt)
             if rc_cm != 0:
                 raise RuntimeError(f"git commit failed: {err_cm}")
+            # Delete any stale remote branch first (safe: _find_matching_dependabot_pr verified no open/merged PR).
+            run_command(
+                ["git", "push", "origin", "--delete", branch_name],
+                cwd=after_wt,
+                timeout=30.0,
+                env=gh_env,
+            )
             rc_push, _, err_push = run_command(
                 ["git", "push", "-u", "origin", branch_name],
                 cwd=after_wt,
@@ -2365,8 +2921,9 @@ def _evaluate_and_resolve_single_issue(
             if rc_push != 0:
                 raise RuntimeError(f"git push failed: {err_push}")
         finally:
-            _remove_worktree(repo_dir, before_wt)
-            _remove_worktree(repo_dir, after_wt)
+            with _GIT_REPO_LOCK:
+                _remove_worktree(repo_dir, before_wt)
+                _remove_worktree(repo_dir, after_wt)
 
     pr_body = (
         f"Automated dependency update resolving #{issue_number}.\n\n"
@@ -2408,7 +2965,7 @@ def _evaluate_and_resolve_single_issue(
 
     with merge_lock:
         created_meta = _gh_json(
-            ["pr", "view", str(created_pr_num), "--repo", repo, "--json", "mergeStateStatus"],
+            ["pr", "view", str(created_pr_num), "--repo", repo, "--json", "mergeStateStatus,headRefName,headRefOid"],
             gh_env=gh_env,
         )
         approved, merged, approval_note, merge_err = _approve_and_merge_pr(
@@ -2418,20 +2975,14 @@ def _evaluate_and_resolve_single_issue(
             pr_body,
             gh_env=gh_env,
             expect_checks=True,
+            head_branch=branch_name,
         )
         if not merged:
-            run_command(
-                [
-                    "gh",
-                    "issue",
-                    "comment",
-                    str(issue_number),
-                    "--repo",
-                    repo,
-                    "--body",
-                    f"Opened PR #{created_pr_num}, but merge was blocked: {merge_err}",
-                ],
-                env=gh_env,
+            _post_issue_block(
+                repo,
+                issue_number,
+                f"Opened PR #{created_pr_num}, but merge was blocked: {merge_err}",
+                gh_env=gh_env,
             )
             return ResolutionResult(
                 kind="issue",
@@ -2457,6 +3008,8 @@ def _evaluate_and_resolve_single_issue(
             ],
             env=gh_env,
         )
+        if _has_label(issue_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+            _remove_label_best_effort(repo, "issue", issue_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
 
     return ResolutionResult(
         kind="issue",
@@ -2479,6 +3032,7 @@ def resolve_dependabot_issues_parallel(
     dry_run: bool = False,
     use_ai: bool = False,
     merge_lock: threading.Lock | None = None,
+    gh_env: Mapping[str, str] | None = None,
 ) -> list[ResolutionResult]:
     """Inspect and resolve trusted Dependabot issues in parallel using isolated worktrees."""
     checked_repo = validate_repo(repo)
@@ -2488,7 +3042,7 @@ def resolve_dependabot_issues_parallel(
 
     resolved_repo_dir = Path(repo_dir).resolve()
     lock = merge_lock if merge_lock is not None else threading.Lock()
-    gh_env = _capture_gh_env()
+    effective_gh_env = dict(gh_env) if gh_env is not None else _capture_gh_env()
 
     candidate_prs_raw = _gh_json(
         [
@@ -2503,7 +3057,7 @@ def resolve_dependabot_issues_parallel(
             "--json",
             "number,title,body,author,state,url,headRefName,isCrossRepository,headRepositoryOwner",
         ],
-        gh_env=gh_env,
+        gh_env=effective_gh_env,
     )
     candidate_prs = candidate_prs_raw if isinstance(candidate_prs_raw, list) else []
 
@@ -2520,7 +3074,7 @@ def resolve_dependabot_issues_parallel(
                 dry_run=dry_run,
                 use_ai=use_ai,
                 merge_lock=lock,
-                gh_env=gh_env,
+                gh_env=effective_gh_env,
             ): issue_num
             for issue_num in checked_issues
         }
@@ -2559,7 +3113,7 @@ def discover_open_dependabot(repo: str, *, gh_env: Mapping[str, str] | None = No
             "--limit",
             "100",
             "--json",
-            "number,title,author,isDraft,isCrossRepository,headRepositoryOwner",
+            "number,title,author,isDraft,isCrossRepository,headRepositoryOwner,labels",
         ],
         gh_env=env,
     )
@@ -2567,6 +3121,8 @@ def discover_open_dependabot(repo: str, *, gh_env: Mapping[str, str] | None = No
     if isinstance(prs_raw, list):
         for pr in prs_raw:
             if isinstance(pr, Mapping):
+                if _has_label(pr, _NEEDS_HUMAN_REVIEW_LABEL):
+                    continue
                 ok, _ = is_trusted_dependabot_pr(pr, checked_repo)
                 if ok and "number" in pr:
                     pr_numbers.append(validate_positive_int(pr["number"]))
@@ -2586,6 +3142,8 @@ def discover_open_dependabot(repo: str, *, gh_env: Mapping[str, str] | None = No
     issue_numbers: list[int] = []
     for issue in issue_items:
         if "pull_request" in issue:
+            continue
+        if _has_label(issue, _NEEDS_HUMAN_REVIEW_LABEL):
             continue
         ok, _ = is_trusted_dependabot_issue(issue)
         if ok and "number" in issue:
@@ -2681,15 +3239,32 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                     loss_report=loss_report,
                     breaking_report=breaking_report,
                 )
+                head_branch = str(pr_meta.get("headRefName") or "").strip() or None
                 approved, merged, approval_note, merge_err = _approve_and_merge_pr(
-                    repo, pr_number, pr_meta, audit_body, gh_env=gh_env
+                    repo, pr_number, pr_meta, audit_body, gh_env=gh_env, head_branch=head_branch
                 )
                 if not merged:
-                    _post_pr_block(repo, pr_number, f"{audit_body}\n\n**Merge Blocked:** {merge_err}", gh_env=gh_env)
-                    result = ResolutionResult(
-                        "pr", pr_number, "blocked", approved, False, False, merge_err or "Merge failed", {}
-                    )
+                    if merge_err == "REBASED":
+                        result = ResolutionResult(
+                            kind="pr",
+                            number=pr_number,
+                            action="rebased",
+                            approved=approved,
+                            merged=False,
+                            closed=False,
+                            summary="Requested @dependabot rebase due to merge conflict",
+                            details={"approval_note": approval_note, "update": asdict(update)},
+                        )
+                    else:
+                        _post_pr_block(
+                            repo, pr_number, f"{audit_body}\n\n**Merge Blocked:** {merge_err}", gh_env=gh_env
+                        )
+                        result = ResolutionResult(
+                            "pr", pr_number, "blocked", approved, False, False, merge_err or "Merge failed", {}
+                        )
                 else:
+                    if _has_label(pr_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+                        _remove_label_best_effort(repo, "pr", pr_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
                     result = ResolutionResult(
                         kind="pr",
                         number=pr_number,
@@ -2769,6 +3344,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         use_ai=args.use_ai,
         merge_lock=merge_lock,
+        gh_env=gh_env,
     )
     issue_results = resolve_dependabot_issues_parallel(
         repo,
@@ -2778,6 +3354,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         use_ai=args.use_ai,
         merge_lock=merge_lock,
+        gh_env=gh_env,
     )
     all_results = pr_results + issue_results
     print(json.dumps([asdict(r) for r in all_results], indent=2))

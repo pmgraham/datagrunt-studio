@@ -30,6 +30,13 @@ def _load_script(name: str):
 dr = _load_script("dependabot_resolver")
 
 
+@pytest.fixture(autouse=True)
+def _reset_resolver_caches() -> None:
+    dr._ENSURED_LABELS.clear()
+    with dr._PORT_LOCK:
+        dr._RECENT_PORTS.clear()
+
+
 def _make_snapshot(
     *,
     label: str = "before",
@@ -859,6 +866,8 @@ def test_resolve_dependabot_prs_parallel_concurrency_merge_403_behind_and_block(
             if sub == ["pr", "checks"]:
                 return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
             if sub == ["pr", "update-branch"]:
+                num = int(argv[3])
+                pr_metas[num]["headRefOid"] = "2222222222222222222222222222222222229999"
                 return 0, "updated", ""
             if sub == ["pr", "review"]:
                 num = int(argv[3])
@@ -867,7 +876,7 @@ def test_resolve_dependabot_prs_parallel_concurrency_merge_403_behind_and_block(
                 return 0, "approved", ""
             if sub == ["pr", "merge"]:
                 return 0, "merged", ""
-            if sub in (["pr", "comment"], ["pr", "edit"]):
+            if sub in (["pr", "comment"], ["pr", "edit"], ["label", "create"]):
                 return 0, "", ""
         raise AssertionError(f"Unexpected command: {argv}")
 
@@ -953,8 +962,10 @@ def test_resolve_dependabot_issues_parallel_links_merged_pr_and_blocks_on_loss(
     def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
         argv = list(cmd)
         if argv[0] == "git":
-            if argv[1:3] == ["status", "--porcelain"]:
-                return 0, "M  worker/pyproject.toml", ""
+            if argv[1:] == ["diff", "--name-only"]:
+                return 0, "worker/pyproject.toml", ""
+            if argv[1:] in (["diff", "--cached", "--name-only"], ["ls-files", "--others", "--exclude-standard"]):
+                return 0, "", ""
             return 0, "", ""
         if argv[0] == "gh":
             with lock:
@@ -965,7 +976,7 @@ def test_resolve_dependabot_issues_parallel_links_merged_pr_and_blocks_on_loss(
             if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
                 num = int(argv[-1].rsplit("/", 1)[-1])
                 return 0, json.dumps(issue_metas[num]), ""
-            if sub in (["issue", "close"], ["issue", "comment"]):
+            if sub in (["issue", "close"], ["issue", "comment"], ["issue", "edit"], ["label", "create"]):
                 return 0, "", ""
         raise AssertionError(f"Unexpected command: {argv}")
 
@@ -987,6 +998,7 @@ def test_resolve_dependabot_issues_parallel_links_merged_pr_and_blocks_on_loss(
     assert r22.closed is False
     assert r22.merged is False
     assert any(c[:4] == ["gh", "issue", "comment", "22"] for c in gh_calls)
+    assert any(c[:4] == ["gh", "issue", "edit", "22"] and "--add-label" in c for c in gh_calls)
     assert not any(c[:4] == ["gh", "issue", "close", "22"] for c in gh_calls)
     assert not any(c[:3] == ["gh", "pr", "create"] for c in gh_calls)
 
@@ -1707,3 +1719,1753 @@ def test_capture_snapshot_strips_virtual_env(tmp_path: Path, monkeypatch: pytest
     for argv, env in seen_envs:
         assert env is not None, f"Expected explicit clean env for {argv}"
         assert "VIRTUAL_ENV" not in env, f"VIRTUAL_ENV leaked into {argv}"
+
+
+# ---------------------------------------------------------------------------
+# 8. Zero-touch auto-merge & parallel snapshot improvements
+# ---------------------------------------------------------------------------
+
+
+def test_allocate_loopback_port_thread_safe_and_resets_recent_cache() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        ports = list(pool.map(lambda _: dr._allocate_loopback_port(), range(48)))
+
+    assert len(ports) == 48
+    assert len(set(ports)) == 48
+    assert all(1 <= p <= 65535 for p in ports)
+
+    # Populate > 128 entries and verify _RECENT_PORTS resets cleanly on next allocation
+    with dr._PORT_LOCK:
+        dr._RECENT_PORTS.clear()
+        dr._RECENT_PORTS.update(range(10000, 10129))
+        assert len(dr._RECENT_PORTS) == 129
+
+    new_port = dr._allocate_loopback_port()
+    with dr._PORT_LOCK:
+        assert dr._RECENT_PORTS == {new_port}
+
+
+def test_capture_snapshot_syncs_worker_venv_before_go_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    (worker_dir / "pyproject.toml").write_text('[project]\nname = "w"\n', encoding="utf-8")
+
+    monkeypatch.setattr(dr.shutil, "which", lambda name: f"/usr/bin/{name}")
+    cmds: list[list[str]] = []
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:2] == ["git", "rev-parse"]:
+            return 0, "cafebabe", ""
+        cmds.append(argv)
+        if argv[:3] == ["/usr/bin/uv", "sync", "--extra"]:
+            venv_bin = worker_dir / ".venv" / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            (venv_bin / "pytest").write_text("#!/bin/sh\n", encoding="utf-8")
+            (venv_bin / "ruff").write_text("#!/bin/sh\n", encoding="utf-8")
+            (venv_bin / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+    snap = dr.capture_snapshot(tmp_path, "before", run_smoke=False)
+    assert snap.go_vet_ok is True
+    assert snap.ruff_ok is True
+    assert cmds[0][:3] == ["/usr/bin/uv", "sync", "--extra"]
+    go_vet_idx = next(i for i, c in enumerate(cmds) if c[:2] == ["/usr/bin/go", "vet"])
+    go_test_idx = next(i for i, c in enumerate(cmds) if c[:2] == ["/usr/bin/go", "test"])
+    assert 0 < go_vet_idx < go_test_idx
+
+
+def test_capture_before_after_snapshots_runs_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before_dir = tmp_path / "before"
+    after_dir = tmp_path / "after"
+    before_dir.mkdir()
+    after_dir.mkdir()
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def fake_capture(repo_dir: Path, label: str, *, run_smoke: bool = True):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.05)
+            return _make_snapshot(label=label, commit_sha=repo_dir.name)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(dr, "capture_snapshot", fake_capture)
+    before_snap, after_snap = dr._capture_before_after_snapshots(before_dir, after_dir, run_smoke=False)
+    assert max_active == 2
+    assert before_snap.label == "before" and before_snap.commit_sha == "before"
+    assert after_snap.label == "after" and after_snap.commit_sha == "after"
+
+
+def test_label_helpers_anti_spam_discovery_and_removal(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert dr._has_label({"labels": [{"name": "Needs-Human-Review"}]}, "needs-human-review") is True
+    assert dr._has_label({"labels": ["needs-human-review"]}, "NEEDS-HUMAN-REVIEW") is True
+    assert dr._has_label({"labels": [{"name": "dependencies"}]}, "needs-human-review") is False
+    assert dr._has_label({}, "needs-human-review") is False
+    assert dr._has_label("not-a-dict", "needs-human-review") is False  # type: ignore[arg-type]
+
+    gh_calls: list[list[str]] = []
+
+    def fake_run(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        gh_calls.append(argv)
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_run)
+
+    # _ensure_label caches per (repo, label)
+    dr._post_pr_block("pmgraham/datagrunt-studio", 10, "blocked pr", gh_env={})
+    dr._post_issue_block("pmgraham/datagrunt-studio", 20, "blocked issue", gh_env={})
+    label_creates = [c for c in gh_calls if c[:3] == ["gh", "label", "create"]]
+    assert len(label_creates) == 1
+    assert "--force" in label_creates[0]
+    assert ["gh", "pr", "comment", "10", "--repo", "pmgraham/datagrunt-studio", "--body", "blocked pr"] in gh_calls
+    assert [
+        "gh",
+        "pr",
+        "edit",
+        "10",
+        "--repo",
+        "pmgraham/datagrunt-studio",
+        "--add-label",
+        "needs-human-review",
+    ] in gh_calls
+    assert [
+        "gh",
+        "issue",
+        "comment",
+        "20",
+        "--repo",
+        "pmgraham/datagrunt-studio",
+        "--body",
+        "blocked issue",
+    ] in gh_calls
+    assert [
+        "gh",
+        "issue",
+        "edit",
+        "20",
+        "--repo",
+        "pmgraham/datagrunt-studio",
+        "--add-label",
+        "needs-human-review",
+    ] in gh_calls
+
+    # discover_open_dependabot requests labels and skips needs-human-review items
+    seen_pr_list_cmd: list[str] = []
+
+    def fake_discover(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "list"]:
+            seen_pr_list_cmd.extend(argv)
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "number": 1,
+                            "author": {"login": "dependabot[bot]"},
+                            "isDraft": False,
+                            "isCrossRepository": False,
+                            "headRepositoryOwner": {"login": "pmgraham"},
+                            "labels": [{"name": "needs-human-review"}],
+                        },
+                        {
+                            "number": 2,
+                            "author": {"login": "dependabot[bot]"},
+                            "isDraft": False,
+                            "isCrossRepository": False,
+                            "headRepositoryOwner": {"login": "pmgraham"},
+                            "labels": [{"name": "dependencies"}],
+                        },
+                    ]
+                ),
+                "",
+            )
+        if argv[:2] == ["gh", "api"] and "/issues?" in argv[-1]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        [
+                            {
+                                "number": 11,
+                                "user": {"login": "dependabot[bot]"},
+                                "labels": [{"name": "Needs-Human-Review"}],
+                            },
+                            {
+                                "number": 12,
+                                "user": {"login": "dependabot[bot]"},
+                                "labels": [],
+                            },
+                        ]
+                    ]
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_discover)
+    discovered = dr.discover_open_dependabot("pmgraham/datagrunt-studio")
+    assert discovered == {"prs": [2], "issues": [12]}
+    json_idx = seen_pr_list_cmd.index("--json")
+    assert "labels" in seen_pr_list_cmd[json_idx + 1].split(",")
+
+
+def test_remove_needs_human_review_label_on_successful_pr_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    gh_calls: list[list[str]] = []
+
+    pr_meta = {
+        "number": 70,
+        "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+        "headRefOid": "4444444444444444444444444444444444444444",
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "go.mod"}, {"path": "go.sum"}],
+        "labels": [{"name": "needs-human-review"}],
+        "state": "OPEN",
+    }
+
+    def fake_run(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, "deadbeef" * 5, ""
+            return 0, "", ""
+        gh_calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub == ["pr", "edit"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(dr, "run_command", fake_run)
+
+    res = dr._evaluate_and_resolve_single_pr(
+        repo,
+        70,
+        tmp_path,
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res.action == "merged"
+    assert [
+        "gh",
+        "pr",
+        "edit",
+        "70",
+        "--repo",
+        repo,
+        "--remove-label",
+        "needs-human-review",
+    ] in gh_calls
+
+
+def test_ci_workflow_dispatch_fallback_missing_and_transient_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    # 1) expect_checks=True: 2 consecutive no_checks -> dispatches ci.yml ONCE -> waits and passes
+    calls_1: list[list[str]] = []
+    responses_1 = iter(
+        [
+            (1, "", "no checks reported"),
+            (0, "[]", ""),
+            (0, "", ""),  # workflow run ci.yml
+            (0, "[]", ""),  # grace wait
+            (0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""),
+        ]
+    )
+
+    def fake_cmd_1(cmd, cwd=None, *, timeout=30.0, env=None):
+        calls_1.append(list(cmd))
+        return next(responses_1)
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd_1)
+    ok_1, detail_1 = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        15,
+        gh_env={},
+        expect_checks=True,
+        head_branch="fix/dependabot-issue-15",
+    )
+    assert ok_1 is True
+    assert "passing" in detail_1
+    dispatch_calls_1 = [c for c in calls_1 if c[:3] == ["gh", "workflow", "run"]]
+    assert dispatch_calls_1 == [
+        ["gh", "workflow", "run", "ci.yml", "--repo", "pmgraham/datagrunt-studio", "--ref", "fix/dependabot-issue-15"]
+    ]
+
+    # 2) expect_checks=False: Failing CI checks -> dispatches ci.yml ONCE -> sleeps -> polls run -> passes
+    clock["now"] = 0.0
+    sleeps.clear()
+    calls_2: list[list[str]] = []
+    responses_2 = iter(
+        [
+            (0, json.dumps([{"name": "ci", "state": "FAILURE", "bucket": "fail"}]), ""),
+            (0, "", ""),  # workflow run ci.yml
+            (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 501,
+                            "headSha": "deadbeef" * 5,
+                            "status": "in_progress",
+                            "conclusion": "",
+                            "createdAt": "2026-12-13T10:00:00Z",
+                        }
+                    ]
+                ),
+                "",
+            ),
+            (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 501,
+                            "headSha": "deadbeef" * 5,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "createdAt": "2026-12-13T10:00:00Z",
+                        }
+                    ]
+                ),
+                "",
+            ),
+        ]
+    )
+
+    def fake_cmd_2(cmd, cwd=None, *, timeout=30.0, env=None):
+        calls_2.append(list(cmd))
+        return next(responses_2)
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd_2)
+    ok_2, detail_2 = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        16,
+        gh_env={},
+        expect_checks=False,
+        head_branch="dependabot/pip/worker/fastapi-0.116.0",
+    )
+    assert ok_2 is True
+    assert "passing" in detail_2
+    assert len([c for c in calls_2 if c[:3] == ["gh", "workflow", "run"]]) == 1
+    assert any(c[:3] == ["gh", "run", "list"] and "--event" in c and "workflow_dispatch" in c for c in calls_2)
+    assert dr._CI_POLL_INTERVAL_SECONDS in sleeps
+
+
+def test_approve_and_merge_pr_unknown_refresh_and_dirty_rebase_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    # 1) UNKNOWN mergeStateStatus refreshes after 2.0s sleep and merges on CLEAN
+    calls_unknown: list[list[str]] = []
+
+    def fake_unknown(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        calls_unknown.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "mergeable": "MERGEABLE",
+                        "headRefName": "dependabot/go_modules/foo-1.0.1",
+                        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_unknown)
+    res_unknown = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt-studio",
+        50,
+        {
+            "state": "OPEN",
+            "mergeStateStatus": "UNKNOWN",
+            "headRefName": "dependabot/go_modules/foo-1.0.1",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        "audit",
+        gh_env={},
+    )
+    assert res_unknown == (True, True, None, None)
+    assert 2.0 in sleeps
+
+    # 2) DIRTY mergeStateStatus without existing marker -> posts @dependabot rebase, exits 0 via resolve-pr
+    head_oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    dirty_pr_meta = {
+        "number": 51,
+        "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+        "headRefOid": head_oid,
+        "mergeStateStatus": "DIRTY",
+        "mergeable": "CONFLICTING",
+        "files": [{"path": "go.mod"}, {"path": "go.sum"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    existing_comments: list[dict[str, str]] = []
+    dirty_calls: list[list[str]] = []
+
+    def fake_dirty(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, head_oid, ""
+            return 0, "", ""
+        dirty_calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            return 0, json.dumps(dirty_pr_meta), ""
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return 0, json.dumps(existing_comments), ""
+        if sub in (["pr", "comment"], ["pr", "edit"], ["label", "create"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(dr, "run_command", fake_dirty)
+
+    rc_rebased = dr.main(
+        ["resolve-pr", "--repo", "pmgraham/datagrunt-studio", "--pr", "51", "--repo-dir", str(tmp_path)]
+    )
+    assert rc_rebased == 0
+    comment_calls = [c for c in dirty_calls if c[:4] == ["gh", "pr", "comment", "51"]]
+    assert len(comment_calls) == 1
+    assert "@dependabot rebase" in comment_calls[0][-1]
+    assert f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->" in comment_calls[0][-1]
+    assert not any(c[:4] == ["gh", "pr", "edit", "51"] for c in dirty_calls)
+
+    # 3) DIRTY mergeStateStatus WITH existing marker -> blocks and applies needs-human-review
+    dirty_calls.clear()
+    existing_comments.append({"body": f"@dependabot rebase\n\n<!-- dependabot-auto-resolve-rebase:{head_oid} -->"})
+    rc_still_dirty = dr.main(
+        ["resolve-pr", "--repo", "pmgraham/datagrunt-studio", "--pr", "51", "--repo-dir", str(tmp_path)]
+    )
+    assert rc_still_dirty == 1
+    assert any(c[:4] == ["gh", "pr", "edit", "51"] and "--add-label" in c for c in dirty_calls)
+
+
+def test_issue_empty_uv_diff_diagnostic_and_stale_branch_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+
+    # 1) Empty uv diff posts clear diagnostic via _post_issue_block
+    uv_issue_meta = {
+        "number": 90,
+        "title": "Bump starlette from 0.40.0 to 0.41.0 in /worker",
+        "body": "Transitive dependency bump",
+        "author": {"login": "dependabot[bot]"},
+        "authorAssociation": "NONE",
+        "labels": [],
+        "state": "OPEN",
+    }
+    uv_gh_calls: list[list[str]] = []
+
+    def fake_uv_empty(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:] in (
+                ["diff", "--name-only"],
+                ["diff", "--cached", "--name-only"],
+                ["ls-files", "--others", "--exclude-standard"],
+            ):
+                return 0, "", ""
+            return 0, "", ""
+        uv_gh_calls.append(argv)
+        if argv[:2] == ["gh", "api"] and "/issues/90" in argv[-1]:
+            return 0, json.dumps(uv_issue_meta), ""
+        if argv[1:3] in (["issue", "comment"], ["issue", "edit"], ["label", "create"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        dr, "_apply_deterministic_issue_update", lambda *_a, **_kw: (True, "Updated uv dependency starlette -> 0.41.0")
+    )
+    monkeypatch.setattr(dr, "run_command", fake_uv_empty)
+
+    uv_res = dr._evaluate_and_resolve_single_issue(
+        repo,
+        90,
+        tmp_path,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert uv_res.action == "blocked"
+    assert "worker/pyproject.toml" in uv_res.summary
+    assert "uv.lock" in uv_res.summary
+    comment_bodies = [c[-1] for c in uv_gh_calls if c[:4] == ["gh", "issue", "comment", "90"]]
+    assert len(comment_bodies) == 1
+    assert "worker/pyproject.toml" in comment_bodies[0] and "uv.lock" in comment_bodies[0]
+    assert any(c[:4] == ["gh", "issue", "edit", "90"] and "--add-label" in c for c in uv_gh_calls)
+
+    # 2) Full issue resolution deletes stale remote branch before push, creates PR, closes & removes label
+    issue_meta_ok = {
+        "number": 91,
+        "title": "Bump fastapi from 0.115.0 to 0.116.0 in /worker",
+        "body": "Update fastapi",
+        "author": {"login": "dependabot[bot]"},
+        "authorAssociation": "NONE",
+        "labels": [{"name": "needs-human-review"}],
+        "state": "OPEN",
+    }
+    git_calls: list[list[str]] = []
+    gh_calls: list[list[str]] = []
+
+    def fake_full_issue(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            git_calls.append(argv)
+            if argv[1:] == ["diff", "--name-only"]:
+                return 0, "worker/pyproject.toml", ""
+            if argv[1:] in (["diff", "--cached", "--name-only"], ["ls-files", "--others", "--exclude-standard"]):
+                return 0, "", ""
+            if argv[:4] == ["git", "push", "origin", "--delete"]:
+                return 1, "", "remote ref does not exist"
+            return 0, "", ""
+        gh_calls.append(argv)
+        sub = argv[1:3]
+        if argv[:2] == ["gh", "api"] and "/issues/91" in argv[-1]:
+            return 0, json.dumps(issue_meta_ok), ""
+        if sub == ["pr", "create"]:
+            return 0, "https://github.com/pmgraham/datagrunt-studio/pull/301", ""
+        if sub == ["pr", "view"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "headRefName": "fix/dependabot-issue-91",
+                        "headRefOid": "cccccccccccccccccccccccccccccccccccccccc",
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub in (["issue", "close"], ["issue", "edit"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(dr, "run_command", fake_full_issue)
+
+    full_res = dr._evaluate_and_resolve_single_issue(
+        repo,
+        91,
+        tmp_path,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert full_res.action == "merged"
+    assert full_res.closed is True
+    assert full_res.details["created_pr"] == 301
+
+    delete_idx = git_calls.index(["git", "push", "origin", "--delete", "fix/dependabot-issue-91"])
+    push_idx = git_calls.index(["git", "push", "-u", "origin", "fix/dependabot-issue-91"])
+    assert delete_idx < push_idx
+    assert [
+        "gh",
+        "issue",
+        "edit",
+        "91",
+        "--repo",
+        repo,
+        "--remove-label",
+        "needs-human-review",
+    ] in gh_calls
+
+
+def test_ci_dispatch_skipped_when_second_poll_passes_and_merge_retry_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    # 1) expect_checks=True + head_branch: 1st check no_checks -> sleep -> 2nd check pass -> 0 dispatches
+    cmds_no_dispatch: list[list[str]] = []
+    polls = iter(
+        [
+            (1, "", "no checks reported"),
+            (0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""),
+        ]
+    )
+
+    def fake_polls(cmd, cwd=None, *, timeout=30.0, env=None):
+        cmds_no_dispatch.append(list(cmd))
+        return next(polls)
+
+    monkeypatch.setattr(dr, "run_command", fake_polls)
+    ok, _ = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        33,
+        gh_env={},
+        expect_checks=True,
+        head_branch="dependabot/go_modules/foo-1.0.1",
+    )
+    assert ok is True
+    assert len(cmds_no_dispatch) == 2
+    assert not any(c[:3] == ["gh", "workflow", "run"] for c in cmds_no_dispatch)
+
+    # 2) Jittered retry sleep respects max_total_seconds and max_attempts
+    clock["now"] = 0.0
+    sleeps.clear()
+    monkeypatch.setattr(dr.random, "uniform", lambda _a, _b: 1.5)
+
+    def fake_retry_fail(cmd, cwd=None, *, timeout=30.0, env=None):
+        sub = list(cmd)[1:3]
+        if sub == ["pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE"}), ""
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 1, "", "Base branch was modified. Try again."
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_retry_fail)
+    approved, merged, _note, err = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt-studio",
+        34,
+        {"state": "OPEN", "mergeStateStatus": "CLEAN"},
+        "audit",
+        gh_env={},
+        max_attempts=5,
+        max_total_seconds=5.0,
+    )
+    assert approved is True and merged is False
+    assert err is not None
+    # attempt 1: delay = 2.0 + 1.5 = 3.5 (< 5.0); attempt 2: delay = 4.0 + 1.5 = 5.5 (clock becomes 9.0 >= 5.0);
+    # attempt 3: (9.0 < 5.0) is False so loop breaks without extra sleep.
+    assert sleeps == [3.5, 5.5]
+
+    # 3) _cmd_evaluate_pr removes needs-human-review upon successful merge
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    before_path.write_text(json.dumps(_make_snapshot(label="before").to_dict()), encoding="utf-8")
+    after_path.write_text(json.dumps(_make_snapshot(label="after").to_dict()), encoding="utf-8")
+
+    eval_calls: list[list[str]] = []
+    pr_meta_labeled = {
+        "number": 35,
+        "title": "build(deps): bump github.com/stretchr/testify from v1.9.0 to v1.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/testify-1.9.1",
+        "headRefOid": "dddddddddddddddddddddddddddddddddddddddd",
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "go.mod"}, {"path": "go.sum"}],
+        "labels": [{"name": "needs-human-review"}],
+        "state": "OPEN",
+    }
+
+    def fake_eval(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        eval_calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            return 0, json.dumps(pr_meta_labeled), ""
+        if sub == ["pr", "diff"]:
+            return 0, "+require github.com/stretchr/testify v1.9.1\n", ""
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub == ["pr", "edit"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_eval)
+    rc_eval = dr.main(
+        [
+            "evaluate-pr",
+            "--repo",
+            "pmgraham/datagrunt-studio",
+            "--pr",
+            "35",
+            "--before-snapshot",
+            str(before_path),
+            "--after-snapshot",
+            str(after_path),
+            "--approve-and-merge",
+        ]
+    )
+    assert rc_eval == 0
+    assert [
+        "gh",
+        "pr",
+        "edit",
+        "35",
+        "--repo",
+        "pmgraham/datagrunt-studio",
+        "--remove-label",
+        "needs-human-review",
+    ] in eval_calls
+
+
+# ---------------------------------------------------------------------------
+# 9. Review fix regressions (real git repo + CI/merge races + defensive checks)
+# ---------------------------------------------------------------------------
+
+
+def _init_real_git_repo(repo_dir: Path) -> str:
+    """Create a real git repository with an initial commit on main and return its SHA."""
+    assert dr.run_command(["git", "init", "-b", "main"], cwd=repo_dir)[0] == 0
+    assert dr.run_command(["git", "config", "user.name", "Test Bot"], cwd=repo_dir)[0] == 0
+    assert dr.run_command(["git", "config", "user.email", "test@example.com"], cwd=repo_dir)[0] == 0
+    (repo_dir / "go.mod").write_text("module example.com/app\n\ngo 1.22.0\n", encoding="utf-8")
+    (repo_dir / "worker").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "worker" / "pyproject.toml").write_text(
+        '[project]\nname = "w"\ndependencies = ["fastapi>=0.115.0", "zope.interface>=6.0"]\n',
+        encoding="utf-8",
+    )
+    assert dr.run_command(["git", "add", "."], cwd=repo_dir)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "initial commit"], cwd=repo_dir)[0] == 0
+    rc, sha, err = dr.run_command(["git", "rev-parse", "HEAD"], cwd=repo_dir)
+    assert rc == 0, err
+    return sha
+
+
+def test_real_git_repo_before_wt_uses_base_sha_and_after_wt_uses_pr_head_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin_dir = tmp_path / "origin.git"
+    origin_dir.mkdir()
+    assert dr.run_command(["git", "init", "--bare", "-b", "main"], cwd=origin_dir)[0] == 0
+
+    work_clone = tmp_path / "seed"
+    work_clone.mkdir()
+    base_sha = _init_real_git_repo(work_clone)
+    assert dr.run_command(["git", "remote", "add", "origin", str(origin_dir)], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "push", "-u", "origin", "main"], cwd=work_clone)[0] == 0
+
+    # Create a distinct PR commit and push it to refs/pull/42/head
+    assert dr.run_command(["git", "checkout", "-b", "dependabot/go_modules/pkg/errors-0.9.1"], cwd=work_clone)[0] == 0
+    (work_clone / "go.mod").write_text("module example.com/app\n\ngo 1.22.0\n// bumped\n", encoding="utf-8")
+    assert dr.run_command(["git", "add", "go.mod"], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "bump pkg/errors"], cwd=work_clone)[0] == 0
+    rc_pr_sha, pr_head_sha, _ = dr.run_command(["git", "rev-parse", "HEAD"], cwd=work_clone)
+    assert rc_pr_sha == 0 and pr_head_sha != base_sha
+    assert dr.run_command(["git", "push", "origin", "HEAD:refs/pull/42/head"], cwd=work_clone)[0] == 0
+
+    # Local clone used by resolver sits on main at base_sha
+    local_repo = tmp_path / "local"
+    assert dr.run_command(["git", "clone", str(origin_dir), str(local_repo)], cwd=tmp_path)[0] == 0
+
+    pr_meta = {
+        "number": 42,
+        "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+        "headRefOid": pr_head_sha,
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "go.mod"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    real_run_command = dr.run_command
+    observed_commits: dict[str, str] = {}
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            return real_run_command(argv, cwd=cwd, timeout=timeout, env=env)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    def fake_capture_snapshot(wt_path: Path, label: str, *, run_smoke: bool = True):
+        rc, head_sha, err = real_run_command(["git", "rev-parse", "HEAD"], cwd=wt_path)
+        assert rc == 0, err
+        observed_commits[label] = head_sha
+        return _make_snapshot(label=label, commit_sha=head_sha)
+
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+    monkeypatch.setattr(dr, "capture_snapshot", fake_capture_snapshot)
+
+    res = dr._evaluate_and_resolve_single_pr(
+        "pmgraham/datagrunt-studio",
+        42,
+        local_repo,
+        dry_run=True,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res.action == "dry-run-ready"
+    assert observed_commits["before"] == base_sha
+    assert observed_commits["after"] == pr_head_sha
+    assert observed_commits["before"] != observed_commits["after"]
+
+
+def test_real_git_repo_get_worktree_changed_files_unstaged_staged_untracked(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _init_real_git_repo(repo_dir)
+
+    # Unstaged modification to worker/pyproject.toml must return exact path without slicing off leading 'w'
+    pyproject = repo_dir / "worker" / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "w"\ndependencies = ["fastapi>=0.116.0", "zope.interface>=6.0"]\n',
+        encoding="utf-8",
+    )
+    assert dr._get_worktree_changed_files(repo_dir) == ["worker/pyproject.toml"]
+
+    # Stage go.mod, keep worker/pyproject.toml both staged and unstaged, and add untracked worker/uv.lock
+    go_mod = repo_dir / "go.mod"
+    go_mod.write_text("module example.com/app\n\ngo 1.22.0\n// staged\n", encoding="utf-8")
+    assert dr.run_command(["git", "add", "go.mod", "worker/pyproject.toml"], cwd=repo_dir)[0] == 0
+    pyproject.write_text(
+        '[project]\nname = "w"\ndependencies = ["fastapi>=0.117.0", "zope.interface>=6.0"]\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "worker" / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    changed = dr._get_worktree_changed_files(repo_dir)
+    assert changed == ["worker/pyproject.toml", "go.mod", "worker/uv.lock"]
+
+
+def test_ci_dispatch_and_stale_check_races(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    # 1) expect_checks=True: dispatch failure fails closed with explicit reason
+    responses_dispatch_fail = iter(
+        [
+            (1, "", "no checks reported"),
+            (0, "[]", ""),
+            (1, "", "workflow dispatch forbidden"),
+        ]
+    )
+    monkeypatch.setattr(dr, "run_command", lambda *_a, **_kw: next(responses_dispatch_fail))
+    ok_df, detail_df = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        101,
+        gh_env={},
+        expect_checks=True,
+        head_branch="fix/dependabot-issue-101",
+    )
+    assert ok_df is False
+    assert "CI checks missing and dispatch failed" in detail_df
+
+    # 2) expect_checks=True: dispatched=True but checks stay empty past 90s grace -> fails closed (no false-pass)
+    clock["now"] = 0.0
+    sleeps.clear()
+
+    def fake_always_empty(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:3] == ["gh", "workflow", "run"]:
+            return 0, "", ""
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, "[]", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_always_empty)
+    ok_empty, detail_empty = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        102,
+        gh_env={},
+        expect_checks=True,
+        head_branch="fix/dependabot-issue-102",
+    )
+    assert ok_empty is False
+    assert detail_empty == "Dispatched ci.yml but no CI checks appeared within grace period"
+
+    # 3) Stale failing PR check does NOT abort _wait_for_dispatched_ci_run; filters by head_oid
+    clock["now"] = 0.0
+    sleeps.clear()
+    new_oid = "9999999999999999999999999999999999999999"
+    stale_oid = "1111111111111111111111111111111111111111"
+    saw_commands: list[list[str]] = []
+
+    def fake_stale_pr_check(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        saw_commands.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "checks"]:
+            # Remains stale fail throughout
+            return 0, json.dumps([{"name": "ci", "state": "FAILURE", "bucket": "fail"}]), ""
+        if sub == ["workflow", "run"]:
+            return 0, "", ""
+        if sub == ["run", "list"]:
+            run_list_calls = [c for c in saw_commands if c[1:3] == ["run", "list"]]
+            if len(run_list_calls) == 1:
+                return (
+                    0,
+                    json.dumps(
+                        [
+                            {
+                                "databaseId": 700,
+                                "headSha": stale_oid,
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "createdAt": "2026-12-13T09:00:00Z",
+                            }
+                        ]
+                    ),
+                    "",
+                )
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 701,
+                            "headSha": new_oid,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "createdAt": "2026-12-13T10:00:00Z",
+                        },
+                        {
+                            "databaseId": 700,
+                            "headSha": stale_oid,
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "createdAt": "2026-12-13T09:00:00Z",
+                        },
+                    ]
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_stale_pr_check)
+    ok_stale, detail_stale = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        103,
+        gh_env={},
+        expect_checks=False,
+        head_branch="dependabot/pip/worker/fastapi-0.116.0",
+        head_oid=new_oid,
+    )
+    assert ok_stale is True
+    assert "701" in detail_stale
+    assert len([c for c in saw_commands if c[1:3] == ["pr", "checks"]]) == 1
+
+    # 4) _wait_for_dispatched_ci_run fails closed if no run appears within 90s grace
+    clock["now"] = 0.0
+    sleeps.clear()
+    monkeypatch.setattr(dr, "run_command", lambda *_a, **_kw: (0, "[]", ""))
+    ok_missing, detail_missing = dr._wait_for_dispatched_ci_run(
+        "pmgraham/datagrunt-studio",
+        "fix/dependabot-issue-104",
+        head_oid=new_oid,
+        gh_env={},
+    )
+    assert ok_missing is False
+    assert detail_missing == "Dispatched ci.yml run did not appear"
+
+    # 5) _wait_for_dispatched_ci_run fails when conclusion != success
+    clock["now"] = 0.0
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda *_a, **_kw: (
+            0,
+            json.dumps(
+                [
+                    {
+                        "databaseId": 808,
+                        "headSha": new_oid,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "createdAt": "2026-12-13T10:00:00Z",
+                    }
+                ]
+            ),
+            "",
+        ),
+    )
+    ok_fail_run, detail_fail_run = dr._wait_for_dispatched_ci_run(
+        "pmgraham/datagrunt-studio",
+        "fix/dependabot-issue-105",
+        head_oid=new_oid,
+        gh_env={},
+    )
+    assert ok_fail_run is False
+    assert "failure" in detail_fail_run
+
+
+def test_post_update_branch_head_oid_polling_and_new_merge_retry_markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    old_oid = "1111111111111111111111111111111111111111"
+    new_oid = "2222222222222222222222222222222222222222"
+    oid_polls = 0
+    merge_calls = 0
+    observed_head_oids: list[str] = []
+
+    def fake_wait(
+        repo,
+        pr_number,
+        *,
+        gh_env,
+        expect_checks=False,
+        head_branch=None,
+        head_oid="",
+        max_wait_seconds=600.0,
+    ):
+        observed_head_oids.append(head_oid)
+        return True, "All 1 CI checks passing"
+
+    monkeypatch.setattr(dr, "_wait_for_pr_checks_with_dispatch", fake_wait)
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal oid_polls, merge_calls
+        argv = list(cmd)
+        sub = argv[1:3]
+        if sub == ["pr", "update-branch"]:
+            return 0, "updated", ""
+        if sub == ["pr", "view"]:
+            if "--json" in argv and argv[argv.index("--json") + 1] == "headRefOid":
+                oid_polls += 1
+                oid = old_oid if oid_polls == 1 else new_oid
+                return 0, json.dumps({"headRefOid": oid}), ""
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "mergeable": "MERGEABLE",
+                        "headRefName": "dependabot/go_modules/foo-1.0.1",
+                        "headRefOid": new_oid,
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            merge_calls += 1
+            if merge_calls == 1:
+                return 1, "", "Required status check 'ci' is expected."
+            if merge_calls == 2:
+                return 1, "", "Waiting for status to be reported; mergeability unknown."
+            return 0, "merged", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+    res = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt-studio",
+        110,
+        {
+            "state": "OPEN",
+            "mergeStateStatus": "BEHIND",
+            "headRefName": "dependabot/go_modules/foo-1.0.1",
+            "headRefOid": old_oid,
+        },
+        "audit",
+        gh_env={},
+    )
+    assert res == (True, True, None, None)
+    assert oid_polls == 2
+    assert observed_head_oids[0] == new_oid
+    assert merge_calls == 3
+
+
+def test_closed_issue_paginated_rebase_comments_and_defensive_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) Closed issue short-circuits cleanly
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, **_kw: (0, json.dumps({"number": 200, "state": "closed"}), ""),
+    )
+    closed_res = dr._evaluate_and_resolve_single_issue(
+        "pmgraham/datagrunt-studio",
+        200,
+        tmp_path,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert closed_res.action == "closed"
+    assert closed_res.closed is True
+
+    # 2) Paginated nested comment list detection + comment failure error return
+    head_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    marker = f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
+    pr_meta = {
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "state": "OPEN",
+        "mergeStateStatus": "DIRTY",
+        "headRefName": "dependabot/go_modules/foo-1.0.0",
+        "headRefOid": head_oid,
+    }
+
+    seen_api_args: list[list[str]] = []
+
+    def fake_paginated_comments(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:2] == ["gh", "api"]:
+            seen_api_args.append(argv)
+            # --paginate --slurp returns a list of pages
+            return 0, json.dumps([[{"body": "unrelated"}], [{"body": f"@dependabot rebase\n\n{marker}"}]]), ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_paginated_comments)
+    res_persists = dr._approve_and_merge_pr("pmgraham/datagrunt-studio", 201, pr_meta, "audit", gh_env={})
+    assert res_persists == (False, False, None, "Merge conflict (DIRTY) persists after @dependabot rebase")
+    assert any("--paginate" in c and "--slurp" in c and "per_page=100" in c[-1] for c in seen_api_args)
+
+    def fake_comment_fail(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:2] == ["gh", "api"]:
+            return 0, json.dumps([[]]), ""
+        if argv[:3] == ["gh", "pr", "comment"]:
+            return 1, "", "HTTP 403 comment forbidden"
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_comment_fail)
+    res_comment_fail = dr._approve_and_merge_pr("pmgraham/datagrunt-studio", 202, pr_meta, "audit", gh_env={})
+    assert res_comment_fail == (False, False, None, "Failed to request @dependabot rebase: HTTP 403 comment forbidden")
+
+    # 3) _apply_deterministic_issue_update rejects leading '-' and supports dotted Python package names
+    ok_dash_pkg, msg_dash_pkg = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("--evil-flag", "1.0.0", "1.1.0", "gomod", "minor"),
+        repo="pmgraham/datagrunt-studio",
+        gh_env={},
+    )
+    assert ok_dash_pkg is False and "leading dash" in msg_dash_pkg
+
+    ok_dash_target, msg_dash_target = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("fastapi", "0.115.0", "--upgrade", "uv", "minor"),
+        repo="pmgraham/datagrunt-studio",
+        gh_env={},
+    )
+    assert ok_dash_target is False and "leading dash" in msg_dash_target
+
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir(exist_ok=True)
+    pyproject = worker_dir / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "w"\ndependencies = ["zope.interface>=6.0"]\n', encoding="utf-8")
+    monkeypatch.setattr(dr.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(dr, "run_command", lambda *_a, **_kw: (0, "synced", ""))
+    ok_dot, _ = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("zope-interface", "6.0", "7.0.1", "uv", "major"),
+        repo="pmgraham/datagrunt-studio",
+        gh_env={},
+    )
+    assert ok_dot is True
+    assert '"zope.interface>=7.0.1"' in pyproject.read_text(encoding="utf-8")
+
+    # 4) _evaluate_and_resolve_single_pr includes `state` in refreshed gh pr view --json under merge_lock
+    pr_views: list[list[str]] = []
+    pr_meta_203 = {
+        "number": 203,
+        "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+        "headRefOid": head_oid,
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "go.mod"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    def fake_pr_203(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, head_oid, ""
+            return 0, "", ""
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            pr_views.append(argv)
+            return 0, json.dumps(pr_meta_203), ""
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(dr, "run_command", fake_pr_203)
+    res_203 = dr._evaluate_and_resolve_single_pr(
+        "pmgraham/datagrunt-studio",
+        203,
+        tmp_path,
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res_203.action == "merged"
+    assert len(pr_views) >= 2
+    refresh_json_fields = pr_views[1][pr_views[1].index("--json") + 1].split(",")
+    assert "state" in refresh_json_fields
+
+
+def test_cmd_sweep_preserves_gh_env_after_scrub_sensitive_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_sweep_secret")
+    monkeypatch.setenv("GH_TOKEN", "gho_sweep_secret")
+    monkeypatch.setenv("SITE_TOKEN", "ghs_sweep_secret")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic secret")
+
+    pr_meta = {
+        "number": 10,
+        "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "go.mod"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+    issue_meta = {
+        "number": 20,
+        "title": "Bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Tracking issue",
+        "author": {"login": "dependabot[bot]"},
+        "authorAssociation": "NONE",
+        "labels": [],
+        "state": "OPEN",
+    }
+    candidate_prs = [
+        {
+            "number": 10,
+            "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+            "body": "Resolves #20",
+            "author": {"login": "dependabot[bot]"},
+            "state": "MERGED",
+            "url": "https://github.com/pmgraham/datagrunt-studio/pull/10",
+            "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+        }
+    ]
+
+    recorded_gh_envs: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_detect_breaking(update, body, diff_text, repo_dir, *, use_ai=False):
+        # Simulate AI review scrubbing os.environ during PR resolution phase
+        dr.scrub_sensitive_env()
+        return dr.BreakingChangeReport(False, "high", (), (), False, None)
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, "deadbeef" * 5, ""
+            return 0, "", ""
+        if argv[0] == "gh":
+            recorded_gh_envs.append((argv, dict(env) if env is not None else None))
+            if argv[:3] == ["gh", "pr", "list"]:
+                if "--state" in argv and argv[argv.index("--state") + 1] == "all":
+                    return 0, json.dumps(candidate_prs), ""
+                return 0, json.dumps([pr_meta]), ""
+            if argv[:2] == ["gh", "api"] and "/issues?" in argv[-1]:
+                return 0, json.dumps([[issue_meta]]), ""
+            if argv[:2] == ["gh", "api"] and "/issues/20" in argv[-1]:
+                return 0, json.dumps(issue_meta), ""
+            if argv[:3] == ["gh", "pr", "view"]:
+                return 0, json.dumps(pr_meta), ""
+            if argv[:3] == ["gh", "pr", "checks"]:
+                return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+            if argv[:3] == ["gh", "pr", "review"]:
+                return 0, "approved", ""
+            if argv[:3] == ["gh", "pr", "merge"]:
+                return 0, "merged", ""
+            if argv[:3] == ["gh", "issue", "close"]:
+                return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(dr, "detect_breaking_changes", fake_detect_breaking)
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+
+    rc = dr.main(["sweep", "--repo", "pmgraham/datagrunt-studio", "--repo-dir", str(tmp_path), "--max-workers", "1"])
+    assert rc == 0
+    out_payload = json.loads(capsys.readouterr().out)
+    assert [(item["kind"], item["number"], item["action"]) for item in out_payload] == [
+        ("pr", 10, "merged"),
+        ("issue", 20, "linked"),
+    ]
+
+    # os.environ was scrubbed during PR resolution
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "SITE_TOKEN", "GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_0"):
+        assert os.environ.get(key) is None
+
+    # Issue resolution phase still received the pre-scrub captured gh_env
+    issue_cmds = [
+        (argv, env)
+        for argv, env in recorded_gh_envs
+        if argv[:3] == ["gh", "issue", "close"]
+        or (argv[:2] == ["gh", "api"] and "/issues/20" in argv[-1])
+        or (argv[:3] == ["gh", "pr", "list"] and "--state" in argv and argv[argv.index("--state") + 1] == "all")
+    ]
+    assert len(issue_cmds) == 3
+    for argv, env in issue_cmds:
+        assert env is not None, f"Missing env for {argv}"
+        assert env["GITHUB_TOKEN"] == "ghp_sweep_secret"
+        assert env["GH_TOKEN"] == "gho_sweep_secret"
+        assert env["SITE_TOKEN"] == "ghs_sweep_secret"
+        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_VALUE_0"] == "AUTHORIZATION: basic secret"
+
+
+def test_wait_for_pr_checks_with_dispatch_excludes_existing_run_ids_and_approve_preserves_retry_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 0.0}
+
+    def fake_sleep(sec: float) -> None:
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    # 1) Pre-existing workflow_dispatch databaseId is excluded even when headSha matches
+    head_oid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    run_list_polls = 0
+
+    def fake_exclude_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal run_list_polls
+        argv = list(cmd)
+        sub = argv[1:3]
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "FAILURE", "bucket": "fail"}]), ""
+        if sub == ["workflow", "run"]:
+            return 0, "", ""
+        if sub == ["run", "list"]:
+            run_list_polls += 1
+            if "--json" in argv and argv[argv.index("--json") + 1] == "databaseId":
+                return 0, json.dumps([{"databaseId": 500}, {"databaseId": 499}]), ""
+            if run_list_polls == 2:
+                return (
+                    0,
+                    json.dumps(
+                        [
+                            {
+                                "databaseId": 500,
+                                "headSha": head_oid,
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "createdAt": "2026-12-13T10:00:00Z",
+                            }
+                        ]
+                    ),
+                    "",
+                )
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 501,
+                            "headSha": head_oid,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "createdAt": "2026-12-13T10:01:00Z",
+                        },
+                        {
+                            "databaseId": 500,
+                            "headSha": head_oid,
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "createdAt": "2026-12-13T10:00:00Z",
+                        },
+                    ]
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_exclude_cmd)
+    ok_excl, detail_excl = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        301,
+        gh_env={},
+        expect_checks=False,
+        head_branch="dependabot/pip/worker/fastapi-0.116.0",
+        head_oid=head_oid,
+    )
+    assert ok_excl is True
+    assert "501" in detail_excl
+    assert run_list_polls == 3
+
+    # 2) _approve_and_merge_pr preserves require_checks=True across retries after BEHIND update-branch
+    clock["now"] = 0.0
+    real_wait = dr._wait_for_pr_checks_with_dispatch
+    observed_wait_flags: list[tuple[bool, bool]] = []
+
+    def spy_wait(repo, pr_number, *, gh_env, expect_checks=False, allow_fail_dispatch=True, **kwargs):
+        observed_wait_flags.append((expect_checks, allow_fail_dispatch))
+        return real_wait(
+            repo,
+            pr_number,
+            gh_env=gh_env,
+            expect_checks=expect_checks,
+            allow_fail_dispatch=allow_fail_dispatch,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(dr, "_wait_for_pr_checks_with_dispatch", spy_wait)
+
+    merge_attempts_1 = 0
+    attempt2_checks = 0
+
+    def fake_preserve_require(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal merge_attempts_1, attempt2_checks
+        argv = list(cmd)
+        sub = argv[1:3]
+        if sub == ["pr", "update-branch"]:
+            return 0, "updated", ""
+        if sub == ["pr", "view"]:
+            if "--json" in argv and argv[argv.index("--json") + 1] == "headRefOid":
+                return 0, json.dumps({"headRefOid": head_oid}), ""
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "mergeable": "MERGEABLE",
+                        "headRefName": "dependabot/go_modules/foo-1.0.1",
+                        "headRefOid": head_oid,
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            if merge_attempts_1 == 0:
+                return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+            attempt2_checks += 1
+            if attempt2_checks == 1:
+                return 0, "[]", ""
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            merge_attempts_1 += 1
+            if merge_attempts_1 == 1:
+                return 1, "", "Base branch was modified. Try again."
+            return 0, "merged", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_preserve_require)
+    res_preserve = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt-studio",
+        302,
+        {
+            "state": "OPEN",
+            "mergeStateStatus": "BEHIND",
+            "headRefName": "dependabot/go_modules/foo-1.0.1",
+            "headRefOid": "1111111111111111111111111111111111111111",
+        },
+        "audit",
+        gh_env={},
+        expect_checks=False,
+    )
+    assert res_preserve == (True, True, None, None)
+    assert observed_wait_flags == [(True, True), (True, True)]
+    assert attempt2_checks == 2
+
+    # 3) _approve_and_merge_pr dispatches fail-recovery ci.yml at most once across retry attempts
+    clock["now"] = 0.0
+    observed_wait_flags.clear()
+    dispatch_count = 0
+
+    def fake_single_fail_dispatch(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal dispatch_count
+        argv = list(cmd)
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "mergeable": "MERGEABLE",
+                        "headRefName": "dependabot/go_modules/foo-1.0.1",
+                        "headRefOid": head_oid,
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "FAILURE", "bucket": "fail"}]), ""
+        if sub == ["run", "list"]:
+            if "--json" in argv and argv[argv.index("--json") + 1] == "databaseId":
+                return 0, "[]", ""
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 601,
+                            "headSha": head_oid,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "createdAt": "2026-12-13T10:02:00Z",
+                        }
+                    ]
+                ),
+                "",
+            )
+        if sub == ["workflow", "run"]:
+            dispatch_count += 1
+            return 0, "", ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 1, "", "Base branch was modified. Try again."
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_single_fail_dispatch)
+    res_single_dispatch = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt-studio",
+        303,
+        {
+            "state": "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "headRefName": "dependabot/go_modules/foo-1.0.1",
+            "headRefOid": head_oid,
+        },
+        "audit",
+        gh_env={},
+        expect_checks=False,
+        max_attempts=3,
+    )
+    assert res_single_dispatch == (True, False, None, "Failing CI checks: ci")
+    assert dispatch_count == 1
+    assert observed_wait_flags == [(False, True), (False, False)]
+
+
+def test_dirty_pr_comment_api_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    head_oid = "ffffffffffffffffffffffffffffffffffffffff"
+    marker = f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
+    pr_meta = {
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "state": "OPEN",
+        "mergeStateStatus": "DIRTY",
+        "headRefName": "dependabot/go_modules/foo-1.0.0",
+        "headRefOid": head_oid,
+    }
+
+    # 1) Transient gh api failure retries after 2.0s and detects existing marker without duplicate rebase comment
+    api_attempts = 0
+    comment_calls: list[list[str]] = []
+
+    def fake_transient_api_error(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal api_attempts
+        argv = list(cmd)
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            api_attempts += 1
+            if api_attempts == 1:
+                return 1, "", "HTTP 502 Bad Gateway"
+            return 0, json.dumps([[{"body": f"@dependabot rebase\n\n{marker}"}]]), ""
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        if argv[:3] == ["gh", "pr", "comment"]:
+            comment_calls.append(argv)
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_transient_api_error)
+    res_retry = dr._approve_and_merge_pr("pmgraham/datagrunt-studio", 401, pr_meta, "audit", gh_env={}, max_attempts=3)
+    assert res_retry == (False, False, None, "Merge conflict (DIRTY) persists after @dependabot rebase")
+    assert api_attempts == 2
+    assert sleeps == [2.0]
+    assert comment_calls == []
+
+    # 2) Persistent gh api failure fails closed and never posts @dependabot rebase
+    clock["now"] = 0.0
+    sleeps.clear()
+    comment_calls.clear()
+
+    def fake_persistent_api_error(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return 1, "", "HTTP 500 Internal Server Error"
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        if argv[:3] == ["gh", "pr", "comment"]:
+            comment_calls.append(argv)
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_persistent_api_error)
+    approved, merged, note, err = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt-studio",
+        402,
+        pr_meta,
+        "audit",
+        gh_env={},
+        max_attempts=2,
+    )
+    assert approved is False
+    assert merged is False
+    assert note is None
+    assert err is not None and err.startswith("Failed to inspect PR comments before rebase:")
+    assert "HTTP 500 Internal Server Error" in err
+    assert sleeps == [2.0]
+    assert comment_calls == []

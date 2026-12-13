@@ -36,11 +36,13 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      (github.event.workflow_run.actor.login == 'dependabot[bot]' || startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
+      (github.event.workflow_run.actor.login == 'dependabot[bot]' || startsWith(github.event.workflow_run.head_branch, 'dependabot/')) &&
+      !startsWith(github.event.workflow_run.head_branch, 'fix/dependabot-issue-')
     permissions:
       contents: write
       pull-requests: write
       issues: write
+      actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -96,10 +98,12 @@ jobs:
     name: Resolve Dependabot issue
     if: >-
       github.event_name == 'issues' &&
+      !contains(github.event.issue.labels.*.name, 'needs-human-review') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'dependabot' || github.event.label.name == 'Dependabot') &&
       (
         github.event.issue.user.login == 'dependabot[bot]' ||
         (
-          contains(github.event.issue.labels.*.name, 'dependabot') &&
+          (contains(github.event.issue.labels.*.name, 'dependabot') || contains(github.event.issue.labels.*.name, 'Dependabot')) &&
           (
             github.event.issue.author_association == 'OWNER' ||
             github.event.issue.author_association == 'MEMBER' ||
@@ -111,6 +115,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -164,6 +169,8 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
+      pull-requests: read
+      issues: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -209,6 +216,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -273,6 +281,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
