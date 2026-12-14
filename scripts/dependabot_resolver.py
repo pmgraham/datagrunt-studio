@@ -48,6 +48,10 @@ _TRUSTED_BOT_LOGINS: Final[frozenset[str]] = frozenset({"dependabot[bot]", "app/
 _TRUSTED_ISSUE_ASSOCIATIONS: Final[frozenset[str]] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _GOMOD_FILES: Final[frozenset[str]] = frozenset({"go.mod", "go.sum"})
 _UV_FILES: Final[frozenset[str]] = frozenset({"worker/pyproject.toml", "worker/uv.lock"})
+_CI_WORKFLOW_NAMES: Final[frozenset[str]] = frozenset({"ci"})
+_CI_CHECK_NAMES: Final[frozenset[str]] = frozenset(
+    {"Python worker (pytest + ruff)", "Go web app (vet + test -race + smoke)"}
+)
 
 _CMD_TIMEOUT_SECONDS: Final[float] = 30.0
 _TEST_TIMEOUT_SECONDS: Final[float] = 300.0
@@ -1627,10 +1631,16 @@ def _post_issue_block(repo: str, issue_number: int, comment_body: str, *, gh_env
     )
 
 
-def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> tuple[str, str]:
-    """Return ('pass'|'pending'|'fail'|'no_checks'|'empty', detail) for PR checks."""
+def _check_pr_ci_status(
+    repo: str,
+    pr_number: int,
+    *,
+    gh_env: Mapping[str, str],
+    require_ci_workflow: bool = False,
+) -> tuple[str, str]:
+    """Return ('pass'|'pending'|'fail'|'no_checks'|'empty'|'no_ci_checks', detail) for PR checks."""
     rc, out, err = run_command(
-        ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--json", "name,state,bucket"],
+        ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--json", "name,state,bucket,workflow"],
         env=gh_env,
     )
     if rc != 0:
@@ -1653,6 +1663,18 @@ def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str])
     if failing:
         return "fail", f"Failing CI checks: {', '.join(str(x) for x in failing)}"
 
+    if require_ci_workflow and any(isinstance(c, dict) and "workflow" in c for c in checks):
+        has_ci_check = any(
+            isinstance(c, dict)
+            and (
+                str(c.get("workflow") or "").strip().lower() in _CI_WORKFLOW_NAMES
+                or str(c.get("name") or "").strip() in _CI_CHECK_NAMES
+            )
+            for c in checks
+        )
+        if not has_ci_check:
+            return "no_ci_checks", "Only non-CI checks reported (missing CI workflow checks)"
+
     pending = [c.get("name", "?") for c in checks if isinstance(c, dict) and c.get("bucket") == "pending"]
     if pending:
         return "pending", f"Pending CI checks: {', '.join(str(x) for x in pending)}"
@@ -1668,24 +1690,32 @@ def _wait_for_pr_checks(
     max_wait_seconds: float = _CI_MAX_POLL_SECONDS,
     expect_checks: bool = False,
     empty_grace_seconds: float = 60.0,
+    require_ci_workflow: bool = False,
 ) -> tuple[bool, str]:
     start = time.monotonic()
     deadline = start + max_wait_seconds
     while True:
-        status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
+        status, detail = _check_pr_ci_status(
+            repo,
+            pr_number,
+            gh_env=gh_env,
+            require_ci_workflow=require_ci_workflow,
+        )
         if status == "pass":
             return True, detail
         if status == "fail":
             return False, detail
         now = time.monotonic()
         elapsed = now - start
-        if status in {"no_checks", "empty"}:
+        if status in {"no_checks", "empty", "no_ci_checks"}:
             if expect_checks and elapsed < empty_grace_seconds and now < deadline:
                 time.sleep(_CI_POLL_INTERVAL_SECONDS)
                 continue
             if not expect_checks and status == "empty":
                 return True, "All 0 CI checks passing"
             if status == "no_checks":
+                return False, detail
+            if status == "no_ci_checks" and not expect_checks:
                 return False, detail
             return True, "No CI checks reported after grace period"
         if now >= deadline:
@@ -1852,22 +1882,38 @@ def _wait_for_pr_checks_with_dispatch(
     head_oid: str = "",
     max_wait_seconds: float = _CI_MAX_POLL_SECONDS,
     allow_fail_dispatch: bool = True,
+    force_ci_dispatch: bool = False,
 ) -> tuple[bool, str]:
     """Wait for PR checks, falling back to a single workflow_dispatch when missing or transiently failing."""
     if expect_checks and head_branch:
-        status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
+        if force_ci_dispatch:
+            exclude_run_ids = _list_existing_dispatched_run_ids(repo, head_branch, gh_env=gh_env)
+            dispatched, dispatch_detail = _dispatch_ci_workflow(repo, head_branch, gh_env=gh_env)
+            if not dispatched:
+                return False, f"CI checks missing and dispatch failed: {dispatch_detail}"
+            time.sleep(_CI_POLL_INTERVAL_SECONDS)
+            return _wait_for_dispatched_ci_run(
+                repo,
+                head_branch,
+                head_oid=head_oid,
+                gh_env=gh_env,
+                max_wait_seconds=max_wait_seconds,
+                exclude_run_ids=exclude_run_ids,
+            )
+
+        status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env, require_ci_workflow=True)
         if status == "pass":
             return True, detail
         if status == "fail":
             return False, detail
-        if status in {"no_checks", "empty"}:
+        if status in {"no_checks", "empty", "no_ci_checks"}:
             time.sleep(_CI_POLL_INTERVAL_SECONDS)
-            status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
+            status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env, require_ci_workflow=True)
             if status == "pass":
                 return True, detail
             if status == "fail":
                 return False, detail
-            if status in {"no_checks", "empty"}:
+            if status in {"no_checks", "empty", "no_ci_checks"}:
                 dispatched, dispatch_detail = _dispatch_ci_workflow(repo, head_branch, gh_env=gh_env)
                 if not dispatched:
                     return False, f"CI checks missing and dispatch failed: {dispatch_detail}"
@@ -1878,6 +1924,7 @@ def _wait_for_pr_checks_with_dispatch(
                     max_wait_seconds=max_wait_seconds,
                     expect_checks=True,
                     empty_grace_seconds=90.0,
+                    require_ci_workflow=True,
                 )
                 if ok and wait_detail == "No CI checks reported after grace period":
                     return False, "Dispatched ci.yml but no CI checks appeared within grace period"
@@ -1889,6 +1936,7 @@ def _wait_for_pr_checks_with_dispatch(
             max_wait_seconds=max_wait_seconds,
             expect_checks=True,
             empty_grace_seconds=90.0,
+            require_ci_workflow=True,
         )
 
     ok, detail = _wait_for_pr_checks(
@@ -1924,7 +1972,7 @@ def _approve_and_merge_pr(
     gh_env: Mapping[str, str],
     expect_checks: bool = False,
     head_branch: str | None = None,
-    max_attempts: int = 10,
+    max_attempts: int = 12,
     max_total_seconds: float = 900.0,
 ) -> tuple[bool, bool, str | None, str | None]:
     """Ensure branch up to date + CI passing, approve (with 403 fallback), and squash-merge.
@@ -1939,6 +1987,8 @@ def _approve_and_merge_pr(
     approval_note: str | None = None
     require_checks = expect_checks
     allow_fail_dispatch = True
+    force_ci_dispatch_next = False
+    dispatched_missing_ci_oids: set[str] = set()
 
     for attempt in range(1, max_attempts + 1):
         if attempt == 1:
@@ -1971,9 +2021,35 @@ def _approve_and_merge_pr(
         )
         head_oid = str(current_meta.get("headRefOid") or pr_meta.get("headRefOid") or "").strip()
 
-        if merge_state == "UNKNOWN" and attempt < max_attempts and (time.monotonic() - start) < max_total_seconds:
+        unknown_refreshes = 0
+        while merge_state == "UNKNOWN" and unknown_refreshes < 5 and (time.monotonic() - start) < max_total_seconds:
             time.sleep(2.0)
-            continue
+            unknown_refreshes += 1
+            try:
+                refreshed_meta = _gh_json(
+                    [
+                        "pr",
+                        "view",
+                        str(pr_number),
+                        "--repo",
+                        repo,
+                        "--json",
+                        "mergeStateStatus,state,mergeable,headRefName,headRefOid",
+                    ],
+                    gh_env=gh_env,
+                )
+            except Exception as exc:
+                return approved, False, approval_note, f"Failed to refresh PR #{pr_number} state: {exc}"
+            if not isinstance(refreshed_meta, Mapping):
+                return approved, False, approval_note, f"Invalid PR metadata response while refreshing PR #{pr_number}"
+            current_meta = refreshed_meta
+            if str(current_meta.get("state", "")).upper() == "MERGED":
+                return approved, True, approval_note, None
+            merge_state = str(current_meta.get("mergeStateStatus", "")).upper()
+            effective_head_branch = head_branch or (
+                str(current_meta.get("headRefName") or pr_meta.get("headRefName") or "").strip() or None
+            )
+            head_oid = str(current_meta.get("headRefOid") or pr_meta.get("headRefOid") or "").strip()
 
         if merge_state == "DIRTY" and is_trusted_dependabot_pr(pr_meta, repo)[0] and head_oid:
             marker = f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
@@ -2060,10 +2136,13 @@ def _approve_and_merge_pr(
             "head_oid": expected_head_oid,
         }
         sig_params = inspect.signature(_wait_for_pr_checks_with_dispatch).parameters
-        if "allow_fail_dispatch" in sig_params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-        ):
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if "allow_fail_dispatch" in sig_params or has_var_kw:
             wait_kwargs["allow_fail_dispatch"] = allow_fail_dispatch
+        if force_ci_dispatch_next:
+            force_ci_dispatch_next = False
+            if "force_ci_dispatch" in sig_params or has_var_kw:
+                wait_kwargs["force_ci_dispatch"] = True
         ci_ok, ci_detail = _wait_for_pr_checks_with_dispatch(
             repo,
             pr_number,
@@ -2137,6 +2216,13 @@ def _approve_and_merge_pr(
             and (time.monotonic() - start) < max_total_seconds
             and any(marker in combined_merge for marker in retryable_markers)
         ):
+            if "required status check" in combined_merge or "is expected" in combined_merge:
+                require_checks = True
+                if effective_head_branch:
+                    oid_key = expected_head_oid or head_oid or effective_head_branch
+                    if oid_key not in dispatched_missing_ci_oids:
+                        dispatched_missing_ci_oids.add(oid_key)
+                        force_ci_dispatch_next = True
             time.sleep(min(12.0, 2.0 * attempt) + random.uniform(0.5, 2.5))
             continue
 
@@ -2163,45 +2249,18 @@ def _remove_worktree(repo_dir: Path, wt_path: Path) -> None:
     run_command(["git", "worktree", "prune"], cwd=repo_dir, timeout=30.0)
 
 
-def _evaluate_and_resolve_single_pr(
+def _verify_and_merge_pr_core(
     repo: str,
     pr_number: int,
+    pr_meta_raw: Mapping[str, object],
     repo_dir: Path,
     *,
     dry_run: bool,
     use_ai: bool,
     merge_lock: threading.Lock,
     gh_env: Mapping[str, str],
+    expect_checks: bool = False,
 ) -> ResolutionResult:
-    pr_meta_raw = _gh_json(
-        [
-            "pr",
-            "view",
-            str(pr_number),
-            "--repo",
-            repo,
-            "--json",
-            "number,title,body,author,isDraft,isCrossRepository,headRepositoryOwner,"
-            "baseRefName,headRefName,headRefOid,mergeStateStatus,mergeable,files,labels,state,url",
-        ],
-        gh_env=gh_env,
-    )
-    if not isinstance(pr_meta_raw, Mapping):
-        return ResolutionResult("pr", pr_number, "error", False, False, False, "Invalid PR metadata response", {})
-
-    trusted, trust_reason = is_trusted_dependabot_pr(pr_meta_raw, repo)
-    if not trusted:
-        return ResolutionResult(
-            kind="pr",
-            number=pr_number,
-            action="blocked",
-            approved=False,
-            merged=False,
-            closed=False,
-            summary=f"Untrusted PR blocked: {trust_reason}",
-            details={"trust_reason": trust_reason},
-        )
-
     title = str(pr_meta_raw.get("title", ""))
     body = str(pr_meta_raw.get("body", ""))
     changed_files = _extract_pr_changed_files(pr_meta_raw)
@@ -2345,6 +2404,7 @@ def _evaluate_and_resolve_single_pr(
             latest_meta,
             audit_body,
             gh_env=gh_env,
+            expect_checks=expect_checks,
             head_branch=head_branch,
         )
         if not merged:
@@ -2389,6 +2449,58 @@ def _evaluate_and_resolve_single_pr(
             "loss_report": asdict(loss_report),
             "breaking_report": asdict(breaking_report),
         },
+    )
+
+
+def _evaluate_and_resolve_single_pr(
+    repo: str,
+    pr_number: int,
+    repo_dir: Path,
+    *,
+    dry_run: bool,
+    use_ai: bool,
+    merge_lock: threading.Lock,
+    gh_env: Mapping[str, str],
+) -> ResolutionResult:
+    pr_meta_raw = _gh_json(
+        [
+            "pr",
+            "view",
+            str(pr_number),
+            "--repo",
+            repo,
+            "--json",
+            "number,title,body,author,isDraft,isCrossRepository,headRepositoryOwner,"
+            "baseRefName,headRefName,headRefOid,mergeStateStatus,mergeable,files,labels,state,url",
+        ],
+        gh_env=gh_env,
+    )
+    if not isinstance(pr_meta_raw, Mapping):
+        return ResolutionResult("pr", pr_number, "error", False, False, False, "Invalid PR metadata response", {})
+
+    trusted, trust_reason = is_trusted_dependabot_pr(pr_meta_raw, repo)
+    if not trusted:
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="blocked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=f"Untrusted PR blocked: {trust_reason}",
+            details={"trust_reason": trust_reason},
+        )
+
+    return _verify_and_merge_pr_core(
+        repo,
+        pr_number,
+        pr_meta_raw,
+        repo_dir,
+        dry_run=dry_run,
+        use_ai=use_ai,
+        merge_lock=merge_lock,
+        gh_env=gh_env,
+        expect_checks=False,
     )
 
 
@@ -2759,20 +2871,119 @@ def _evaluate_and_resolve_single_issue(
                 summary=f"Linked and closed via already-merged PR #{pr_num}",
                 details={"linked_pr": pr_num, "pr_state": pr_state},
             )
-        if not dry_run:
-            run_command(
+        if matched_pr.get("headRefName") == f"fix/dependabot-issue-{issue_number}" and not dry_run:
+            pr_meta_raw = _gh_json(
                 [
-                    "gh",
-                    "issue",
-                    "comment",
-                    str(issue_number),
+                    "pr",
+                    "view",
+                    str(pr_num),
                     "--repo",
                     repo,
-                    "--body",
-                    f"Tracked by open Dependabot PR #{pr_num} ({pr_url}).",
+                    "--json",
+                    "number,title,body,author,isDraft,isCrossRepository,headRepositoryOwner,"
+                    "baseRefName,headRefName,headRefOid,mergeStateStatus,mergeable,files,labels,state,url",
                 ],
-                env=gh_env,
+                gh_env=gh_env,
             )
+            if not isinstance(pr_meta_raw, Mapping):
+                err_msg = f"Existing PR #{pr_num} could not be inspected: invalid metadata response"
+                _post_issue_block(repo, issue_number, err_msg, gh_env=gh_env)
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="blocked",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=err_msg,
+                    details={"linked_pr": pr_num, "pr_state": pr_state},
+                )
+            pr_res = _verify_and_merge_pr_core(
+                repo,
+                pr_num,
+                pr_meta_raw,
+                repo_dir,
+                dry_run=dry_run,
+                use_ai=use_ai,
+                merge_lock=merge_lock,
+                gh_env=gh_env,
+                expect_checks=True,
+            )
+            if pr_res.merged:
+                run_command(
+                    [
+                        "gh",
+                        "issue",
+                        "close",
+                        str(issue_number),
+                        "--repo",
+                        repo,
+                        "--comment",
+                        f"Resolved and merged via PR #{pr_num}.",
+                    ],
+                    env=gh_env,
+                )
+                if _has_label(issue_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+                    _remove_label_best_effort(repo, "issue", issue_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="merged",
+                    approved=pr_res.approved,
+                    merged=True,
+                    closed=True,
+                    summary=f"Verified and merged existing PR #{pr_num} closing issue #{issue_number}",
+                    details={"linked_pr": pr_num, "pr_state": pr_state, **pr_res.details},
+                )
+            _post_issue_block(
+                repo,
+                issue_number,
+                f"Existing PR #{pr_num} could not be merged: {pr_res.summary}",
+                gh_env=gh_env,
+            )
+            return ResolutionResult(
+                kind="issue",
+                number=issue_number,
+                action="blocked",
+                approved=pr_res.approved,
+                merged=False,
+                closed=False,
+                summary=pr_res.summary,
+                details={"linked_pr": pr_num, "pr_state": pr_state, **pr_res.details},
+            )
+        if not dry_run:
+            link_prefix = f"Tracked by open Dependabot PR #{pr_num}"
+            link_re = re.compile(rf"Tracked by open Dependabot PR #{pr_num}(?!\d)")
+            already_commented = False
+            try:
+                comments_raw = _gh_json(
+                    ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{issue_number}/comments?per_page=100"],
+                    gh_env=gh_env,
+                )
+                comment_items: list[Mapping[str, object]] = []
+                if isinstance(comments_raw, list):
+                    for entry in comments_raw:
+                        if isinstance(entry, list):
+                            comment_items.extend(item for item in entry if isinstance(item, Mapping))
+                        elif isinstance(entry, Mapping):
+                            comment_items.append(entry)
+                already_commented = any(link_re.search(str(item.get("body", ""))) is not None for item in comment_items)
+            except Exception:
+                already_commented = False
+            if not already_commented:
+                run_command(
+                    [
+                        "gh",
+                        "issue",
+                        "comment",
+                        str(issue_number),
+                        "--repo",
+                        repo,
+                        "--body",
+                        f"{link_prefix} ({pr_url}).",
+                    ],
+                    env=gh_env,
+                )
         return ResolutionResult(
             kind="issue",
             number=issue_number,
