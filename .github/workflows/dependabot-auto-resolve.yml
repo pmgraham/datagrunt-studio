@@ -33,7 +33,7 @@ jobs:
     name: Resolve Dependabot PR after CI completion
     if: >-
       github.event_name == 'workflow_run' &&
-      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'timed_out') &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.event.workflow_run.actor.login == 'dependabot[bot]' || startsWith(github.event.workflow_run.head_branch, 'dependabot/')) &&
@@ -44,7 +44,7 @@ jobs:
       issues: write
       actions: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -87,6 +87,7 @@ jobs:
           args=(
             --repo "$GITHUB_REPOSITORY"
             --pr "$PR_NUM"
+            --close-linked-issues
           )
           if [ -n "${GEMINI_API_KEY:-}" ]; then
             uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4 || true
@@ -102,6 +103,7 @@ jobs:
       (github.event.action != 'labeled' || github.event.label.name == 'dependabot' || github.event.label.name == 'Dependabot') &&
       (
         github.event.issue.user.login == 'dependabot[bot]' ||
+        github.event.issue.user.login == 'app/dependabot' ||
         (
           (contains(github.event.issue.labels.*.name, 'dependabot') || contains(github.event.issue.labels.*.name, 'Dependabot')) &&
           (
@@ -117,7 +119,7 @@ jobs:
       issues: write
       actions: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -218,7 +220,7 @@ jobs:
       issues: write
       actions: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -263,6 +265,7 @@ jobs:
           args=(
             --repo "$GITHUB_REPOSITORY"
             --pr "$PR_NUMBER"
+            --close-linked-issues
           )
           if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
             args+=(--dry-run)
@@ -283,7 +286,7 @@ jobs:
       issues: write
       actions: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       max-parallel: 8

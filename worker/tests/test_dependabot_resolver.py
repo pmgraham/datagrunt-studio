@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -3917,3 +3918,271 @@ def test_resolve_issue_merges_orphaned_fix_branch_pr_and_skips_duplicate_link_co
             "Tracked by open Dependabot PR #702 (https://github.com/pmgraham/datagrunt-studio/pull/702).",
         ]
     ]
+
+
+def test_behind_update_branch_conflict_and_transient_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+    monkeypatch.setattr(dr.random, "uniform", lambda _a, _b: 1.0)
+
+    repo = "pmgraham/datagrunt-studio"
+    head_oid = "cccccccccccccccccccccccccccccccccccccccc"
+    behind_pr_meta = {
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "state": "OPEN",
+        "mergeStateStatus": "BEHIND",
+        "headRefName": "dependabot/go_modules/foo-1.0.1",
+        "headRefOid": head_oid,
+    }
+
+    # 1) BEHIND gh pr update-branch merge conflict triggers @dependabot rebase (REBASED)
+    conflict_calls: list[list[str]] = []
+
+    def fake_behind_conflict(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        conflict_calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "update-branch"]:
+            return 1, "", "pull request branch cannot be cleanly updated due to merge conflict"
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return 0, json.dumps([[]]), ""
+        if sub == ["pr", "comment"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_behind_conflict)
+    res_conflict = dr._approve_and_merge_pr(repo, 801, behind_pr_meta, "audit", gh_env={})
+    assert res_conflict == (False, False, "Requested @dependabot rebase for merge conflict", "REBASED")
+    comment_calls = [c for c in conflict_calls if c[:4] == ["gh", "pr", "comment", "801"]]
+    assert len(comment_calls) == 1
+    assert f"@dependabot rebase\n\n<!-- dependabot-auto-resolve-rebase:{head_oid} -->" == comment_calls[0][-1]
+
+    # 2) BEHIND gh pr update-branch transient error retries and merges
+    clock["now"] = 0.0
+    sleeps.clear()
+    update_attempts = 0
+    new_oid = "dddddddddddddddddddddddddddddddddddddddd"
+
+    def fake_behind_transient(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal update_attempts
+        argv = list(cmd)
+        sub = argv[1:3]
+        if sub == ["pr", "update-branch"]:
+            update_attempts += 1
+            if update_attempts == 1:
+                return 1, "", "HTTP 502 Bad Gateway: please try again"
+            return 0, "updated", ""
+        if sub == ["pr", "view"]:
+            if "--json" in argv and argv[argv.index("--json") + 1] == "headRefOid":
+                return 0, json.dumps({"headRefOid": new_oid}), ""
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "BEHIND",
+                        "mergeable": "MERGEABLE",
+                        "headRefName": "dependabot/go_modules/foo-1.0.1",
+                        "headRefOid": head_oid,
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return (
+                0,
+                json.dumps([{"name": "Go web app (vet + test -race + smoke)", "bucket": "pass", "workflow": "CI"}]),
+                "",
+            )
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_behind_transient)
+    res_retry = dr._approve_and_merge_pr(repo, 802, behind_pr_meta, "audit", gh_env={})
+    assert res_retry == (True, True, None, None)
+    assert update_attempts == 2
+    assert sleeps == [3.0]
+
+
+def test_dirty_pr_rebase_grace_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    head_oid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    marker = f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
+    pr_meta = {
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "state": "OPEN",
+        "mergeStateStatus": "DIRTY",
+        "headRefName": "dependabot/go_modules/foo-1.0.1",
+        "headRefOid": head_oid,
+    }
+
+    now_utc = datetime.now(timezone.utc)
+    recent_ts = (now_utc - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_ts = (now_utc - timedelta(seconds=240)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    comment_created_at = recent_ts
+    posted_comments: list[list[str]] = []
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return (
+                0,
+                json.dumps([[{"body": f"@dependabot rebase\n\n{marker}", "created_at": comment_created_at}]]),
+                "",
+            )
+        if argv[:3] == ["gh", "pr", "comment"]:
+            posted_comments.append(argv)
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+
+    # Recent (< 180s) rebase marker comment returns REBASED instead of blocking
+    res_recent = dr._approve_and_merge_pr(repo, 810, pr_meta, "audit", gh_env={})
+    assert res_recent == (False, False, "Waiting for @dependabot rebase to complete", "REBASED")
+    assert posted_comments == []
+
+    # Stale (>= 180s) rebase marker comment blocks
+    comment_created_at = stale_ts
+    res_stale = dr._approve_and_merge_pr(repo, 810, pr_meta, "audit", gh_env={})
+    assert res_stale == (False, False, None, "Merge conflict (DIRTY) persists after @dependabot rebase")
+    assert posted_comments == []
+
+
+def test_resolve_pr_close_linked_issues_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    pr_url = "https://github.com/pmgraham/datagrunt-studio/pull/901"
+    pr_meta = {
+        "number": 901,
+        "title": "build(deps): bump fastapi from 0.115.0 to 0.116.0 in /worker",
+        "body": "Bumps fastapi from 0.115.0 to 0.116.0.\n\nCloses #910",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/pip/worker/fastapi-0.116.0",
+        "headRefOid": "1234123412341234123412341234123412341234",
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "worker/pyproject.toml"}],
+        "labels": [],
+        "state": "OPEN",
+        "url": pr_url,
+    }
+    open_issues_payload = [
+        [
+            {
+                "number": 910,
+                "title": "Bump fastapi from 0.115.0 to 0.116.0",
+                "body": "Security update for fastapi",
+                "user": {"login": "app/dependabot"},
+                "author_association": "NONE",
+                "labels": [{"name": "needs-human-review"}],
+                "state": "open",
+            },
+            {
+                "number": 911,
+                "title": "Bump unrelated-pkg from 1.0.0 to 1.1.0",
+                "body": "Unrelated update",
+                "user": {"login": "dependabot[bot]"},
+                "author_association": "NONE",
+                "labels": [],
+                "state": "open",
+            },
+            {
+                "number": 901,
+                "title": pr_meta["title"],
+                "body": pr_meta["body"],
+                "user": {"login": "dependabot[bot]"},
+                "pull_request": {"url": pr_url},
+                "state": "open",
+            },
+        ]
+    ]
+
+    gh_calls: list[list[str]] = []
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, "12341234" * 5, ""
+            return 0, "", ""
+        gh_calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "Python worker (pytest + ruff)", "bucket": "pass", "workflow": "CI"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if argv[:2] == ["gh", "api"] and "/issues?state=open" in argv[-1]:
+            return 0, json.dumps(open_issues_payload), ""
+        if sub in (["issue", "close"], ["issue", "edit"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+
+    # 1) Default (close_linked_issues=False) does not query issues
+    rc_default = dr.main(["resolve-pr", "--repo", repo, "--pr", "901", "--repo-dir", str(tmp_path)])
+    assert rc_default == 0
+    out_default = json.loads(capsys.readouterr().out)
+    assert out_default[0]["action"] == "merged"
+    assert "closed_issues" not in out_default[0]["details"]
+    assert not any(c[:2] == ["gh", "api"] and "/issues?state=open" in c[-1] for c in gh_calls)
+
+    # 2) With --close-linked-issues, closes matching open Dependabot issue #910 and removes needs-human-review
+    gh_calls.clear()
+    rc_close = dr.main(
+        ["resolve-pr", "--repo", repo, "--pr", "901", "--repo-dir", str(tmp_path), "--close-linked-issues"]
+    )
+    assert rc_close == 0
+    out_close = json.loads(capsys.readouterr().out)
+    assert out_close[0]["action"] == "merged"
+    assert out_close[0]["details"]["closed_issues"] == [910]
+    assert [
+        "gh",
+        "issue",
+        "close",
+        "910",
+        "--repo",
+        repo,
+        "--comment",
+        f"Resolved by merged Dependabot PR #901 ({pr_url}).",
+    ] in gh_calls
+    assert [
+        "gh",
+        "issue",
+        "edit",
+        "910",
+        "--repo",
+        repo,
+        "--remove-label",
+        "needs-human-review",
+    ] in gh_calls
+    assert not any(c[:4] == ["gh", "issue", "close", "911"] for c in gh_calls)
