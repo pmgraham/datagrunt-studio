@@ -2307,6 +2307,7 @@ def _approve_and_merge_pr(
             and (time.monotonic() - start) < max_total_seconds
             and any(marker in combined_merge for marker in retryable_markers)
         ):
+            fast_ci_dispatch = False
             if "required status check" in combined_merge or "is expected" in combined_merge:
                 require_checks = True
                 if effective_head_branch:
@@ -2314,7 +2315,11 @@ def _approve_and_merge_pr(
                     if oid_key not in dispatched_missing_ci_oids:
                         dispatched_missing_ci_oids.add(oid_key)
                         force_ci_dispatch_next = True
-            time.sleep(min(12.0, 2.0 * attempt) + random.uniform(0.5, 2.5))
+                        fast_ci_dispatch = True
+            if fast_ci_dispatch:
+                time.sleep(1.0)
+            else:
+                time.sleep(min(12.0, 2.0 * attempt) + random.uniform(0.5, 2.5))
             continue
 
         return approved, False, approval_note, f"PR squash merge failed: {err_merge or out_merge}"
@@ -2481,6 +2486,10 @@ def _verify_and_merge_pr_core(
         )
 
     base_ref = validate_git_ref(str(pr_meta_raw.get("baseRefName") or "main"))
+    base_merge_conflict = False
+    base_merge_error = ""
+    loss_report: FunctionalLossReport | None = None
+    breaking_report: BreakingChangeReport | None = None
     with tempfile.TemporaryDirectory(prefix=f"dg-pr-{pr_number}-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         before_wt = tmp_path / "before"
@@ -2518,20 +2527,111 @@ def _verify_and_merge_pr_core(
 
                 _create_isolated_worktree(repo_dir, before_wt, base_sha)
                 _create_isolated_worktree(repo_dir, after_wt, pr_head_sha)
+                rc_anc, _, _ = run_command(
+                    ["git", "merge-base", "--is-ancestor", base_sha, pr_head_sha],
+                    cwd=repo_dir,
+                    timeout=30.0,
+                )
 
-            before_snap, after_snap = _capture_before_after_snapshots(before_wt, after_wt, run_smoke=True)
-            loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
+            if rc_anc != 0:
+                rc_mb, out_mb, err_mb = run_command(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=dependabot-auto-resolver",
+                        "-c",
+                        "user.email=dependabot-auto-resolver@users.noreply.github.com",
+                        "merge",
+                        "--no-edit",
+                        base_sha,
+                    ],
+                    cwd=after_wt,
+                    timeout=60.0,
+                )
+                if rc_mb != 0:
+                    run_command(["git", "merge", "--abort"], cwd=after_wt, timeout=30.0)
+                    base_merge_conflict = True
+                    base_merge_error = err_mb or out_mb
 
-            _, diff_text, _ = run_command(
-                ["git", "diff", before_snap.commit_sha, after_snap.commit_sha],
-                cwd=repo_dir,
-                timeout=60.0,
-            )
-            breaking_report = detect_breaking_changes(update, body, diff_text, after_wt, use_ai=use_ai)
+            if not base_merge_conflict:
+                before_snap, after_snap = _capture_before_after_snapshots(before_wt, after_wt, run_smoke=True)
+                loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
+
+                _, diff_text, _ = run_command(
+                    ["git", "diff", before_snap.commit_sha, after_snap.commit_sha],
+                    cwd=repo_dir,
+                    timeout=60.0,
+                )
+                breaking_report = detect_breaking_changes(update, body, diff_text, after_wt, use_ai=use_ai)
         finally:
             with _GIT_REPO_LOCK:
                 _remove_worktree(repo_dir, before_wt)
                 _remove_worktree(repo_dir, after_wt)
+
+    if base_merge_conflict:
+        head_oid = str(pr_meta_raw.get("headRefOid") or "").strip()
+        if not dry_run and head_oid:
+            _, dirty_result = _handle_dirty_dependabot_pr(
+                repo,
+                pr_number,
+                head_oid,
+                approved=False,
+                approval_note=None,
+                start=time.monotonic(),
+                attempt=1,
+                max_attempts=1,
+                max_total_seconds=30.0,
+                gh_env=gh_env,
+            )
+            assert dirty_result is not None
+            if dirty_result[3] == "REBASED":
+                return ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="rebased",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary="Requested @dependabot rebase due to merge conflict with base branch",
+                    details={"approval_note": dirty_result[2], "update": asdict(update)},
+                )
+            block_reason = dirty_result[3] or base_merge_error
+            _post_pr_block(
+                repo,
+                pr_number,
+                f"### Dependabot Auto-Resolver Blocked PR #{pr_number}\n\n- {block_reason}",
+                gh_env=gh_env,
+            )
+            return ResolutionResult(
+                kind="pr",
+                number=pr_number,
+                action="blocked",
+                approved=False,
+                merged=False,
+                closed=False,
+                summary=block_reason,
+                details={"approval_note": dirty_result[2], "update": asdict(update)},
+            )
+        conflict_summary = f"Merge conflict with {base_ref}: {base_merge_error}".strip()
+        if not dry_run:
+            _post_pr_block(
+                repo,
+                pr_number,
+                f"### Dependabot Auto-Resolver Blocked PR #{pr_number}\n\n- {conflict_summary}",
+                gh_env=gh_env,
+            )
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="blocked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=conflict_summary,
+            details={"update": asdict(update)},
+        )
+
+    assert loss_report is not None and breaking_report is not None
 
     if loss_report.has_functional_loss or breaking_report.has_breaking_changes:
         comment = _format_audit_comment(
@@ -3760,6 +3860,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         use_ai=args.use_ai,
         merge_lock=merge_lock,
         gh_env=gh_env,
+        close_linked_issues=bool(getattr(args, "close_linked_issues", False)),
     )
     issue_results = resolve_dependabot_issues_parallel(
         repo,
@@ -3830,6 +3931,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sweep.add_argument("--max-workers", type=int, default=8, help="Max parallel worktree workers (default: 8).")
     p_sweep.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
     p_sweep.add_argument("--dry-run", action="store_true", help="Run verification without mutating GitHub state.")
+    p_sweep.add_argument(
+        "--close-linked-issues",
+        action="store_true",
+        help="Close matching open Dependabot issues after merging PRs.",
+    )
     p_sweep.set_defaults(func=_cmd_sweep)
 
     return parser
