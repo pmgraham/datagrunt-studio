@@ -3640,6 +3640,7 @@ def test_required_status_check_expected_triggers_force_ci_dispatch_on_retry(
             "dependabot/go_modules/foo-1.2.3",
         ]
     ]
+    assert sleeps[0] == 1.0
 
 
 def test_approve_and_merge_pr_unknown_polls_inner_loop_without_exhausting_max_attempts_1(
@@ -4186,3 +4187,242 @@ def test_resolve_pr_close_linked_issues_flag(
         "needs-human-review",
     ] in gh_calls
     assert not any(c[:4] == ["gh", "issue", "close", "911"] for c in gh_calls)
+
+
+def test_real_git_repo_base_branch_sync_merges_advanced_main_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin_dir = tmp_path / "origin.git"
+    origin_dir.mkdir()
+    assert dr.run_command(["git", "init", "--bare", "-b", "main"], cwd=origin_dir)[0] == 0
+
+    work_clone = tmp_path / "seed"
+    work_clone.mkdir()
+    initial_sha = _init_real_git_repo(work_clone)
+    assert dr.run_command(["git", "remote", "add", "origin", str(origin_dir)], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "push", "-u", "origin", "main"], cwd=work_clone)[0] == 0
+
+    # Branch Dependabot PR from initial_sha
+    assert dr.run_command(["git", "checkout", "-b", "dependabot/go_modules/pkg/errors-0.9.1"], cwd=work_clone)[0] == 0
+    (work_clone / "go.mod").write_text("module example.com/app\n\ngo 1.22.0\n// bumped\n", encoding="utf-8")
+    assert dr.run_command(["git", "add", "go.mod"], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "bump pkg/errors"], cwd=work_clone)[0] == 0
+    rc_pr_sha, pr_head_sha, _ = dr.run_command(["git", "rev-parse", "HEAD"], cwd=work_clone)
+    assert rc_pr_sha == 0 and pr_head_sha != initial_sha
+    assert dr.run_command(["git", "push", "origin", "HEAD:refs/pull/43/head"], cwd=work_clone)[0] == 0
+
+    # Advance main with an unrelated extra file/test commit after the PR branched
+    assert dr.run_command(["git", "checkout", "main"], cwd=work_clone)[0] == 0
+    (work_clone / "worker" / "tests").mkdir(parents=True, exist_ok=True)
+    (work_clone / "worker" / "tests" / "test_new_feature.py").write_text(
+        "def test_new_feature() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    assert dr.run_command(["git", "add", "worker/tests/test_new_feature.py"], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "add new feature test on main"], cwd=work_clone)[0] == 0
+    rc_base_sha, base_sha, _ = dr.run_command(["git", "rev-parse", "HEAD"], cwd=work_clone)
+    assert rc_base_sha == 0 and base_sha not in {initial_sha, pr_head_sha}
+    assert dr.run_command(["git", "push", "origin", "main"], cwd=work_clone)[0] == 0
+
+    local_repo = tmp_path / "local"
+    assert dr.run_command(["git", "clone", str(origin_dir), str(local_repo)], cwd=tmp_path)[0] == 0
+
+    pr_meta = {
+        "number": 43,
+        "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+        "headRefOid": pr_head_sha,
+        "mergeStateStatus": "BEHIND",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "go.mod"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    real_run_command = dr.run_command
+    real_detect_breaking = dr.detect_breaking_changes
+    observed_commits: dict[str, str] = {}
+    observed_has_new_test: dict[str, bool] = {}
+    observed_diffs: list[str] = []
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            return real_run_command(argv, cwd=cwd, timeout=timeout, env=env)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    def fake_capture_snapshot(wt_path: Path, label: str, *, run_smoke: bool = True):
+        rc, head_sha, err = real_run_command(["git", "rev-parse", "HEAD"], cwd=wt_path)
+        assert rc == 0, err
+        observed_commits[label] = head_sha
+        observed_has_new_test[label] = (wt_path / "worker" / "tests" / "test_new_feature.py").is_file()
+        return _make_snapshot(label=label, commit_sha=head_sha)
+
+    def spy_detect_breaking(update, body, diff_text, repo_dir, *, use_ai=False):
+        observed_diffs.append(diff_text)
+        return real_detect_breaking(update, body, diff_text, repo_dir, use_ai=use_ai)
+
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+    monkeypatch.setattr(dr, "capture_snapshot", fake_capture_snapshot)
+    monkeypatch.setattr(dr, "detect_breaking_changes", spy_detect_breaking)
+
+    res = dr._evaluate_and_resolve_single_pr(
+        "pmgraham/datagrunt-studio",
+        43,
+        local_repo,
+        dry_run=True,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res.action == "dry-run-ready"
+    assert observed_commits["before"] == base_sha
+    assert observed_commits["after"] != base_sha
+    assert observed_commits["after"] != pr_head_sha
+    assert observed_has_new_test == {"before": True, "after": True}
+    assert len(observed_diffs) == 1
+    assert "// bumped" in observed_diffs[0]
+    assert "test_new_feature" not in observed_diffs[0]
+
+
+def test_real_git_repo_base_branch_sync_conflict_requests_dependabot_rebase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin_dir = tmp_path / "origin.git"
+    origin_dir.mkdir()
+    assert dr.run_command(["git", "init", "--bare", "-b", "main"], cwd=origin_dir)[0] == 0
+
+    work_clone = tmp_path / "seed"
+    work_clone.mkdir()
+    initial_sha = _init_real_git_repo(work_clone)
+    assert dr.run_command(["git", "remote", "add", "origin", str(origin_dir)], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "push", "-u", "origin", "main"], cwd=work_clone)[0] == 0
+
+    # PR branch modifies go.mod
+    assert dr.run_command(["git", "checkout", "-b", "dependabot/go_modules/pkg/errors-0.9.1"], cwd=work_clone)[0] == 0
+    (work_clone / "go.mod").write_text("module example.com/app\n\ngo 1.22.0\n// pr-bump\n", encoding="utf-8")
+    assert dr.run_command(["git", "add", "go.mod"], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "pr bump go.mod"], cwd=work_clone)[0] == 0
+    rc_pr_sha, pr_head_sha, _ = dr.run_command(["git", "rev-parse", "HEAD"], cwd=work_clone)
+    assert rc_pr_sha == 0 and pr_head_sha != initial_sha
+    assert dr.run_command(["git", "push", "origin", "HEAD:refs/pull/44/head"], cwd=work_clone)[0] == 0
+
+    # Main advances with a conflicting edit to go.mod
+    assert dr.run_command(["git", "checkout", "main"], cwd=work_clone)[0] == 0
+    (work_clone / "go.mod").write_text("module example.com/app\n\ngo 1.23.0\n// main-conflict\n", encoding="utf-8")
+    assert dr.run_command(["git", "add", "go.mod"], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "conflicting main change"], cwd=work_clone)[0] == 0
+    assert dr.run_command(["git", "push", "origin", "main"], cwd=work_clone)[0] == 0
+
+    local_repo = tmp_path / "local"
+    assert dr.run_command(["git", "clone", str(origin_dir), str(local_repo)], cwd=tmp_path)[0] == 0
+
+    pr_meta = {
+        "number": 44,
+        "title": "build(deps): bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/go_modules/pkg/errors-0.9.1",
+        "headRefOid": pr_head_sha,
+        "mergeStateStatus": "DIRTY",
+        "mergeable": "CONFLICTING",
+        "files": [{"path": "go.mod"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    real_run_command = dr.run_command
+    gh_calls: list[list[str]] = []
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            return real_run_command(argv, cwd=cwd, timeout=timeout, env=env)
+        gh_calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return 0, json.dumps([[]]), ""
+        if sub == ["pr", "comment"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+    monkeypatch.setattr(
+        dr,
+        "capture_snapshot",
+        lambda *_a, **_kw: pytest.fail("capture_snapshot should not run when base merge conflicts"),
+    )
+
+    res = dr._evaluate_and_resolve_single_pr(
+        "pmgraham/datagrunt-studio",
+        44,
+        local_repo,
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res.action == "rebased"
+    assert res.approved is False
+    assert res.merged is False
+    assert res.closed is False
+    comment_calls = [c for c in gh_calls if c[:4] == ["gh", "pr", "comment", "44"]]
+    assert len(comment_calls) == 1
+    assert comment_calls[0][-1] == f"@dependabot rebase\n\n<!-- dependabot-auto-resolve-rebase:{pr_head_sha} -->"
+    assert not any(c[:3] == ["gh", "pr", "edit"] for c in gh_calls)
+
+
+def test_sweep_close_linked_issues_flag_forwarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recorded_kwargs: list[dict[str, object]] = []
+
+    monkeypatch.setattr(dr, "discover_open_dependabot", lambda _repo, gh_env=None: {"prs": [10], "issues": []})
+
+    def fake_resolve_prs(
+        repo: str,
+        pr_numbers,
+        repo_dir: Path,
+        **kwargs,
+    ):
+        recorded_kwargs.append(dict(kwargs))
+        return [
+            dr.ResolutionResult(
+                kind="pr",
+                number=10,
+                action="merged",
+                approved=True,
+                merged=True,
+                closed=True,
+                summary="merged",
+                details={},
+            )
+        ]
+
+    monkeypatch.setattr(dr, "resolve_dependabot_prs_parallel", fake_resolve_prs)
+    monkeypatch.setattr(dr, "resolve_dependabot_issues_parallel", lambda *_a, **_kw: [])
+
+    rc_default = dr.main(["sweep", "--repo", "pmgraham/datagrunt-studio", "--repo-dir", str(tmp_path)])
+    assert rc_default == 0
+    capsys.readouterr()
+    assert recorded_kwargs[-1]["close_linked_issues"] is False
+
+    rc_flag = dr.main(
+        ["sweep", "--repo", "pmgraham/datagrunt-studio", "--repo-dir", str(tmp_path), "--close-linked-issues"]
+    )
+    assert rc_flag == 0
+    capsys.readouterr()
+    assert recorded_kwargs[-1]["close_linked_issues"] is True
