@@ -20,6 +20,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Final
 
@@ -58,6 +59,7 @@ _TEST_TIMEOUT_SECONDS: Final[float] = 300.0
 _SMOKE_TIMEOUT_SECONDS: Final[float] = 120.0
 _CI_POLL_INTERVAL_SECONDS: Final[float] = 10.0
 _CI_MAX_POLL_SECONDS: Final[float] = 600.0
+_REBASE_GRACE_SECONDS: Final[float] = 180.0
 _MAX_DIFF_CHARS: Final[int] = 25_000
 _MAX_BODY_CHARS: Final[int] = 12_000
 _NEEDS_HUMAN_REVIEW_LABEL: Final[str] = "needs-human-review"
@@ -1923,7 +1925,7 @@ def _wait_for_pr_checks_with_dispatch(
                     gh_env=gh_env,
                     max_wait_seconds=max_wait_seconds,
                     expect_checks=True,
-                    empty_grace_seconds=90.0,
+                    empty_grace_seconds=180.0,
                     require_ci_workflow=True,
                 )
                 if ok and wait_detail == "No CI checks reported after grace period":
@@ -1935,7 +1937,7 @@ def _wait_for_pr_checks_with_dispatch(
             gh_env=gh_env,
             max_wait_seconds=max_wait_seconds,
             expect_checks=True,
-            empty_grace_seconds=90.0,
+            empty_grace_seconds=180.0,
             require_ci_workflow=True,
         )
 
@@ -1963,6 +1965,74 @@ def _wait_for_pr_checks_with_dispatch(
     return ok, detail
 
 
+def _handle_dirty_dependabot_pr(
+    repo: str,
+    pr_number: int,
+    head_oid: str,
+    *,
+    approved: bool,
+    approval_note: str | None,
+    start: float,
+    attempt: int,
+    max_attempts: int,
+    max_total_seconds: float,
+    gh_env: Mapping[str, str],
+) -> tuple[str, tuple[bool, bool, str | None, str | None] | None]:
+    """Handle a DIRTY/conflicting Dependabot PR by requesting or awaiting `@dependabot rebase`."""
+    marker = f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
+    try:
+        comments_raw = _gh_json(
+            ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
+            gh_env=gh_env,
+        )
+    except Exception as exc:
+        if attempt < max_attempts and (time.monotonic() - start) < max_total_seconds:
+            time.sleep(2.0)
+            return "retry", None
+        return "done", (approved, False, approval_note, f"Failed to inspect PR comments before rebase: {exc}")
+
+    comment_items: list[Mapping[str, object]] = []
+    if isinstance(comments_raw, list):
+        for entry in comments_raw:
+            if isinstance(entry, list):
+                comment_items.extend(item for item in entry if isinstance(item, Mapping))
+            elif isinstance(entry, Mapping):
+                comment_items.append(entry)
+
+    matching_comments = [item for item in comment_items if marker in str(item.get("body", ""))]
+    if not matching_comments:
+        rc_c, out_c, err_c = run_command(
+            [
+                "gh",
+                "pr",
+                "comment",
+                str(pr_number),
+                "--repo",
+                repo,
+                "--body",
+                f"@dependabot rebase\n\n{marker}",
+            ],
+            env=gh_env,
+        )
+        if rc_c != 0:
+            return "done", (approved, False, approval_note, f"Failed to request @dependabot rebase: {err_c or out_c}")
+        return "done", (approved, False, "Requested @dependabot rebase for merge conflict", "REBASED")
+
+    latest_comment = matching_comments[-1]
+    raw_created_at = latest_comment.get("created_at")
+    if isinstance(raw_created_at, str) and raw_created_at.strip():
+        try:
+            created_dt = datetime.fromisoformat(raw_created_at.strip().replace("Z", "+00:00"))
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - created_dt).total_seconds() < _REBASE_GRACE_SECONDS:
+                return "done", (approved, False, "Waiting for @dependabot rebase to complete", "REBASED")
+        except ValueError:
+            pass
+
+    return "done", (approved, False, approval_note, "Merge conflict (DIRTY) persists after @dependabot rebase")
+
+
 def _approve_and_merge_pr(
     repo: str,
     pr_number: int,
@@ -1972,8 +2042,8 @@ def _approve_and_merge_pr(
     gh_env: Mapping[str, str],
     expect_checks: bool = False,
     head_branch: str | None = None,
-    max_attempts: int = 12,
-    max_total_seconds: float = 900.0,
+    max_attempts: int = 20,
+    max_total_seconds: float = 1500.0,
 ) -> tuple[bool, bool, str | None, str | None]:
     """Ensure branch up to date + CI passing, approve (with 403 fallback), and squash-merge.
 
@@ -2052,43 +2122,22 @@ def _approve_and_merge_pr(
             head_oid = str(current_meta.get("headRefOid") or pr_meta.get("headRefOid") or "").strip()
 
         if merge_state == "DIRTY" and is_trusted_dependabot_pr(pr_meta, repo)[0] and head_oid:
-            marker = f"<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
-            try:
-                comments_raw = _gh_json(
-                    ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
-                    gh_env=gh_env,
-                )
-            except Exception as exc:
-                if attempt < max_attempts and (time.monotonic() - start) < max_total_seconds:
-                    time.sleep(2.0)
-                    continue
-                return approved, False, approval_note, f"Failed to inspect PR comments before rebase: {exc}"
-            comment_items: list[Mapping[str, object]] = []
-            if isinstance(comments_raw, list):
-                for entry in comments_raw:
-                    if isinstance(entry, list):
-                        comment_items.extend(item for item in entry if isinstance(item, Mapping))
-                    elif isinstance(entry, Mapping):
-                        comment_items.append(entry)
-            already_requested = any(marker in str(item.get("body", "")) for item in comment_items)
-            if not already_requested:
-                rc_c, out_c, err_c = run_command(
-                    [
-                        "gh",
-                        "pr",
-                        "comment",
-                        str(pr_number),
-                        "--repo",
-                        repo,
-                        "--body",
-                        f"@dependabot rebase\n\n{marker}",
-                    ],
-                    env=gh_env,
-                )
-                if rc_c != 0:
-                    return approved, False, approval_note, f"Failed to request @dependabot rebase: {err_c or out_c}"
-                return approved, False, "Requested @dependabot rebase for merge conflict", "REBASED"
-            return approved, False, approval_note, "Merge conflict (DIRTY) persists after @dependabot rebase"
+            dirty_status, dirty_result = _handle_dirty_dependabot_pr(
+                repo,
+                pr_number,
+                head_oid,
+                approved=approved,
+                approval_note=approval_note,
+                start=start,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                max_total_seconds=max_total_seconds,
+                gh_env=gh_env,
+            )
+            if dirty_status == "retry":
+                continue
+            assert dirty_result is not None
+            return dirty_result
 
         did_update_branch = False
 
@@ -2100,7 +2149,49 @@ def _approve_and_merge_pr(
             )
             upd_msg = f"{err_upd}\n{out_upd}".lower()
             if rc_upd != 0:
-                if "already" not in upd_msg and "up to date" not in upd_msg:
+                if "already" in upd_msg or "up to date" in upd_msg:
+                    pass
+                elif (
+                    ("conflict" in upd_msg or "cannot be cleanly" in upd_msg)
+                    and is_trusted_dependabot_pr(pr_meta, repo)[0]
+                    and head_oid
+                ):
+                    dirty_status, dirty_result = _handle_dirty_dependabot_pr(
+                        repo,
+                        pr_number,
+                        head_oid,
+                        approved=approved,
+                        approval_note=approval_note,
+                        start=start,
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        max_total_seconds=max_total_seconds,
+                        gh_env=gh_env,
+                    )
+                    if dirty_status == "retry":
+                        continue
+                    assert dirty_result is not None
+                    return dirty_result
+                elif (
+                    attempt < max_attempts
+                    and (time.monotonic() - start) < max_total_seconds
+                    and any(
+                        marker in upd_msg
+                        for marker in (
+                            "try again",
+                            "head branch was modified",
+                            "base branch was modified",
+                            "502",
+                            "503",
+                            "504",
+                            "timeout",
+                            "timed out",
+                        )
+                    )
+                ):
+                    time.sleep(min(12.0, 2.0 * attempt) + random.uniform(0.5, 2.5))
+                    continue
+                else:
                     return approved, False, approval_note, f"Failed to update BEHIND branch: {err_upd or out_upd}"
             else:
                 did_update_branch = True
@@ -2249,6 +2340,107 @@ def _remove_worktree(repo_dir: Path, wt_path: Path) -> None:
     run_command(["git", "worktree", "prune"], cwd=repo_dir, timeout=30.0)
 
 
+def _close_linked_dependabot_issues(
+    repo: str,
+    pr_number: int,
+    pr_meta: Mapping[str, object],
+    *,
+    gh_env: Mapping[str, str],
+) -> list[int]:
+    """Best-effort close any open trusted Dependabot issues resolved by a merged PR."""
+    try:
+        issues_raw = _gh_json(
+            ["api", "--paginate", "--slurp", f"repos/{repo}/issues?state=open&per_page=100"],
+            gh_env=gh_env,
+        )
+    except Exception:
+        return []
+
+    issue_items: list[Mapping[str, object]] = []
+    if isinstance(issues_raw, list):
+        for entry in issues_raw:
+            if isinstance(entry, list):
+                issue_items.extend(item for item in entry if isinstance(item, Mapping))
+            elif isinstance(entry, Mapping):
+                issue_items.append(entry)
+
+    pr_title = str(pr_meta.get("title", ""))
+    pr_body = str(pr_meta.get("body", ""))
+    pr_changed_files = _extract_pr_changed_files(pr_meta)
+    pr_update = parse_dependency_update(pr_title, pr_body, pr_changed_files)
+    pr_url = str(pr_meta.get("url") or f"https://github.com/{repo}/pull/{pr_number}")
+
+    merged_pr_candidate: dict[str, object] = {
+        "number": pr_meta.get("number", pr_number),
+        "title": pr_title,
+        "body": pr_body,
+        "author": pr_meta.get("author"),
+        "state": "MERGED",
+        "url": pr_url,
+        "headRefName": pr_meta.get("headRefName"),
+        "isCrossRepository": pr_meta.get("isCrossRepository"),
+        "headRepositoryOwner": pr_meta.get("headRepositoryOwner"),
+    }
+
+    closed_issues: list[int] = []
+    for issue in issue_items:
+        if "pull_request" in issue:
+            continue
+        if not is_trusted_dependabot_issue(issue)[0]:
+            continue
+        raw_num = issue.get("number")
+        if raw_num is None:
+            continue
+        try:
+            issue_num = validate_positive_int(raw_num)
+        except ValueError:
+            continue
+
+        issue_title = str(issue.get("title", ""))
+        issue_body = str(issue.get("body", ""))
+        issue_update = parse_dependency_update(issue_title, issue_body, ())
+        if issue_update.ecosystem == "unknown" and issue_update.package and pr_update.ecosystem != "unknown":
+            issue_update = DependencyUpdate(
+                package=issue_update.package,
+                from_version=issue_update.from_version,
+                to_version=issue_update.to_version,
+                ecosystem=pr_update.ecosystem,
+                bump_type=issue_update.bump_type,
+            )
+
+        matched = _find_matching_dependabot_pr(
+            issue_num,
+            issue_update,
+            [merged_pr_candidate],
+            expected_repo=repo,
+        )
+        if matched is None:
+            continue
+
+        try:
+            rc_close, _, _ = run_command(
+                [
+                    "gh",
+                    "issue",
+                    "close",
+                    str(issue_num),
+                    "--repo",
+                    repo,
+                    "--comment",
+                    f"Resolved by merged Dependabot PR #{pr_number} ({pr_url}).",
+                ],
+                env=gh_env,
+            )
+            if rc_close == 0:
+                if _has_label(issue, _NEEDS_HUMAN_REVIEW_LABEL):
+                    _remove_label_best_effort(repo, "issue", issue_num, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
+                closed_issues.append(issue_num)
+        except Exception:
+            continue
+
+    return closed_issues
+
+
 def _verify_and_merge_pr_core(
     repo: str,
     pr_number: int,
@@ -2260,6 +2452,7 @@ def _verify_and_merge_pr_core(
     merge_lock: threading.Lock,
     gh_env: Mapping[str, str],
     expect_checks: bool = False,
+    close_linked_issues: bool = False,
 ) -> ResolutionResult:
     title = str(pr_meta_raw.get("title", ""))
     body = str(pr_meta_raw.get("body", ""))
@@ -2435,6 +2628,17 @@ def _verify_and_merge_pr_core(
         if _has_label(pr_meta_raw, _NEEDS_HUMAN_REVIEW_LABEL) or _has_label(latest_meta, _NEEDS_HUMAN_REVIEW_LABEL):
             _remove_label_best_effort(repo, "pr", pr_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
 
+    details: dict[str, object] = {
+        "approval_note": approval_note,
+        "update": asdict(update),
+        "loss_report": asdict(loss_report),
+        "breaking_report": asdict(breaking_report),
+    }
+    if close_linked_issues:
+        closed_issues = _close_linked_dependabot_issues(repo, pr_number, latest_meta, gh_env=gh_env)
+        if closed_issues:
+            details["closed_issues"] = closed_issues
+
     return ResolutionResult(
         kind="pr",
         number=pr_number,
@@ -2443,12 +2647,7 @@ def _verify_and_merge_pr_core(
         merged=True,
         closed=True,
         summary=f"Verified and squash-merged {update.package} {update.from_version} -> {update.to_version}",
-        details={
-            "approval_note": approval_note,
-            "update": asdict(update),
-            "loss_report": asdict(loss_report),
-            "breaking_report": asdict(breaking_report),
-        },
+        details=details,
     )
 
 
@@ -2461,6 +2660,7 @@ def _evaluate_and_resolve_single_pr(
     use_ai: bool,
     merge_lock: threading.Lock,
     gh_env: Mapping[str, str],
+    close_linked_issues: bool = False,
 ) -> ResolutionResult:
     pr_meta_raw = _gh_json(
         [
@@ -2501,6 +2701,7 @@ def _evaluate_and_resolve_single_pr(
         merge_lock=merge_lock,
         gh_env=gh_env,
         expect_checks=False,
+        close_linked_issues=close_linked_issues,
     )
 
 
@@ -2514,6 +2715,7 @@ def resolve_dependabot_prs_parallel(
     use_ai: bool = False,
     merge_lock: threading.Lock | None = None,
     gh_env: Mapping[str, str] | None = None,
+    close_linked_issues: bool = False,
 ) -> list[ResolutionResult]:
     """Evaluate and resolve trusted Dependabot PRs in parallel using isolated git worktrees."""
     checked_repo = validate_repo(repo)
@@ -2538,6 +2740,7 @@ def resolve_dependabot_prs_parallel(
                 use_ai=use_ai,
                 merge_lock=lock,
                 gh_env=effective_gh_env,
+                close_linked_issues=close_linked_issues,
             ): pr_num
             for pr_num in checked_prs
         }
@@ -3515,6 +3718,7 @@ def _cmd_resolve_pr(args: argparse.Namespace) -> int:
         max_workers=1,
         dry_run=args.dry_run,
         use_ai=args.use_ai,
+        close_linked_issues=bool(getattr(args, "close_linked_issues", False)),
     )
     print(json.dumps([asdict(r) for r in results], indent=2))
     return 0 if all(r.action not in {"blocked", "error"} for r in results) else 1
@@ -3601,6 +3805,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--repo-dir", default=".", help="Path to repository root.")
     p_pr.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
     p_pr.add_argument("--dry-run", action="store_true", help="Run verification without mutating GitHub PR state.")
+    p_pr.add_argument(
+        "--close-linked-issues",
+        action="store_true",
+        help="Close matching open Dependabot issues after merging the PR.",
+    )
     p_pr.set_defaults(func=_cmd_resolve_pr)
 
     p_issue = subparsers.add_parser("resolve-issue", help="Resolve a single Dependabot issue in an isolated worktree.")
