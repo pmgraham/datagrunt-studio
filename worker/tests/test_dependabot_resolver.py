@@ -4426,3 +4426,424 @@ def test_sweep_close_linked_issues_flag_forwarded(
     assert rc_flag == 0
     capsys.readouterr()
     assert recorded_kwargs[-1]["close_linked_issues"] is True
+
+
+def test_parse_dependency_update_strips_trailing_period_without_backticks() -> None:
+    upd_body = dr.parse_dependency_update(
+        "Update fastapi requirement in /worker",
+        "Bumps [fastapi](https://github.com/fastapi/fastapi) from 0.115.0 to 0.116.0.",
+        ["worker/pyproject.toml"],
+    )
+    assert upd_body.package == "fastapi"
+    assert upd_body.from_version == "0.115.0"
+    assert upd_body.to_version == "0.116.0"
+    assert upd_body.ecosystem == "uv"
+    assert upd_body.bump_type == "minor"
+
+    upd_title = dr.parse_dependency_update(
+        "Bump actions/setup-go from 7.0.0 to 7.1.0.",
+        "",
+        [".github/workflows/ci.yml"],
+    )
+    assert upd_title.from_version == "7.0.0"
+    assert upd_title.to_version == "7.1.0"
+    assert upd_title.bump_type == "minor"
+
+
+def test_apply_deterministic_issue_update_gha_v_prefix_and_subactions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    ci_yml = wf_dir / "ci.yml"
+    codeql_yaml = wf_dir / "codeql.yaml"
+
+    tag_sha = "1111111111111111111111111111111111111111"
+    commit_sha = "2222222222222222222222222222222222222222"
+    codeql_sha = "3333333333333333333333333333333333333333"
+    api_calls: list[str] = []
+
+    def fake_gha_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        endpoint = cmd[-1]
+        api_calls.append(endpoint)
+        if endpoint == "repos/actions/setup-go/git/ref/tags/7.1.0":
+            return 1, "", "Not Found"
+        if endpoint == "repos/actions/setup-go/git/ref/tags/v7.1.0":
+            return 0, json.dumps({"object": {"type": "tag", "sha": tag_sha}}), ""
+        if endpoint == f"repos/actions/setup-go/git/tags/{tag_sha}":
+            return 1, "", "tag lookup error"
+        if endpoint == "repos/actions/setup-go/commits/v7.1.0":
+            return 0, json.dumps({"sha": commit_sha}), ""
+        if endpoint == "repos/github/codeql-action/git/ref/tags/v3.28.0":
+            return 1, "", "Not Found"
+        if endpoint == "repos/github/codeql-action/git/ref/tags/3.28.0":
+            return 0, json.dumps({"object": {"type": "commit", "sha": codeql_sha}}), ""
+        raise AssertionError(f"Unexpected API call: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_gha_cmd)
+
+    ci_yml.write_text(
+        "steps:\n  - uses: actions/setup-go@v6\n",
+        encoding="utf-8",
+    )
+    codeql_yaml.write_text(
+        "steps:\n  - uses: github/codeql-action/init@v3.27.0\n  - uses: github/codeql-action/analyze@v3.27.0\n",
+        encoding="utf-8",
+    )
+
+    ok_go, msg_go = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("actions/setup-go", "7.0.0", "7.1.0", "github-actions", "minor"),
+        repo="pmgraham/datagrunt-studio",
+        gh_env={},
+    )
+    assert ok_go is True, msg_go
+    assert f"uses: actions/setup-go@{commit_sha} # v7.1.0" in ci_yml.read_text(encoding="utf-8")
+    assert "repos/actions/setup-go/commits/v7.1.0" in api_calls
+
+    ok_cq, msg_cq = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("github/codeql-action", "v3.27.0", "v3.28.0", "github-actions", "minor"),
+        repo="pmgraham/datagrunt-studio",
+        gh_env={},
+    )
+    assert ok_cq is True, msg_cq
+    cq_text = codeql_yaml.read_text(encoding="utf-8")
+    assert f"uses: github/codeql-action/init@{codeql_sha} # 3.28.0" in cq_text
+    assert f"uses: github/codeql-action/analyze@{codeql_sha} # 3.28.0" in cq_text
+
+
+def test_apply_deterministic_issue_update_gomod_v_prefix_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dr.shutil, "which", lambda name: f"/usr/bin/{name}")
+    go_calls: list[list[str]] = []
+
+    def fake_go_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        go_calls.append(argv)
+        if argv[1:] == ["get", "golang.org/x/term@0.49.0"]:
+            return 1, "", "go: golang.org/x/term@0.49.0: invalid version: unknown revision 0.49.0"
+        if argv[1:] == ["get", "golang.org/x/term@v0.49.0"]:
+            return 0, "", ""
+        if argv[1:] == ["mod", "tidy"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected go command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_go_cmd)
+
+    ok, msg = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("golang.org/x/term", "0.48.0", "0.49.0", "gomod", "minor"),
+        repo="pmgraham/datagrunt-studio",
+        gh_env={},
+    )
+    assert ok is True
+    assert msg == "Updated gomod dependency golang.org/x/term@v0.49.0"
+    assert go_calls == [
+        ["/usr/bin/go", "get", "golang.org/x/term@0.49.0"],
+        ["/usr/bin/go", "get", "golang.org/x/term@v0.49.0"],
+        ["/usr/bin/go", "mod", "tidy"],
+    ]
+
+
+def test_verify_and_merge_pr_core_short_circuits_merged_and_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    pr_url = "https://github.com/pmgraham/datagrunt-studio/pull/950"
+    base_meta = {
+        "number": 950,
+        "title": "build(deps): bump fastapi from 0.115.0 to 0.116.0 in /worker",
+        "body": "Bumps fastapi from 0.115.0 to 0.116.0.\n\nCloses #951",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/pip/worker/fastapi-0.116.0",
+        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "files": [{"path": "worker/pyproject.toml"}],
+        "labels": [],
+        "url": pr_url,
+    }
+
+    monkeypatch.setattr(
+        dr,
+        "_create_isolated_worktree",
+        lambda *_a, **_kw: pytest.fail("_create_isolated_worktree should not run for MERGED/CLOSED PRs"),
+    )
+
+    closed_calls: list[list[str]] = []
+    open_issues_payload = [
+        [
+            {
+                "number": 951,
+                "title": "Bump fastapi from 0.115.0 to 0.116.0",
+                "body": "Update fastapi",
+                "user": {"login": "dependabot[bot]"},
+                "author_association": "NONE",
+                "labels": [],
+                "state": "open",
+            }
+        ]
+    ]
+
+    def fake_merged_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            raise AssertionError(f"git command should not run: {argv}")
+        closed_calls.append(argv)
+        if argv[:2] == ["gh", "api"] and "/issues?state=open" in argv[-1]:
+            return 0, json.dumps(open_issues_payload), ""
+        if argv[:3] == ["gh", "issue", "close"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_merged_cmd)
+    res_merged = dr._verify_and_merge_pr_core(
+        repo,
+        950,
+        {**base_meta, "state": "MERGED"},
+        tmp_path,
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+        close_linked_issues=True,
+    )
+    assert res_merged.action == "merged"
+    assert res_merged.merged is True
+    assert res_merged.closed is True
+    assert res_merged.approved is False
+    assert res_merged.summary == "PR #950 is already merged"
+    assert res_merged.details["closed_issues"] == [951]
+    assert any(c[:4] == ["gh", "issue", "close", "951"] for c in closed_calls)
+
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, **_kw: pytest.fail(f"No command should run for CLOSED PR: {cmd}"),
+    )
+    res_closed = dr._verify_and_merge_pr_core(
+        repo,
+        950,
+        {**base_meta, "state": "CLOSED"},
+        tmp_path,
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+        close_linked_issues=True,
+    )
+    assert res_closed.action == "closed"
+    assert res_closed.merged is False
+    assert res_closed.closed is True
+    assert res_closed.approved is False
+    assert res_closed.summary == "PR #950 is already closed"
+
+
+def test_approve_and_merge_pr_recovers_concurrent_merge_across_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+
+    # 1) Merged right before gh pr update-branch
+    def fake_merged_before_update(cmd, cwd=None, *, timeout=30.0, env=None):
+        sub = list(cmd)[1:3]
+        if sub == ["pr", "update-branch"]:
+            return 1, "", "GraphQL: Pull Request is closed"
+        if sub == ["pr", "view"]:
+            return 0, json.dumps({"state": "MERGED"}), ""
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_merged_before_update)
+    assert dr._approve_and_merge_pr(
+        repo,
+        960,
+        {"state": "OPEN", "mergeStateStatus": "BEHIND"},
+        "audit",
+        gh_env={},
+        max_attempts=1,
+    ) == (False, True, None, None)
+
+    # 2) Merged right before gh pr review --approve
+    def fake_merged_before_review(cmd, cwd=None, *, timeout=30.0, env=None):
+        sub = list(cmd)[1:3]
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 1, "", "GraphQL: Pull request cannot be reviewed because it is closed"
+        if sub == ["pr", "view"]:
+            return 0, json.dumps({"state": "MERGED"}), ""
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_merged_before_review)
+    assert dr._approve_and_merge_pr(
+        repo,
+        961,
+        {"state": "OPEN", "mergeStateStatus": "CLEAN"},
+        "audit",
+        gh_env={},
+        max_attempts=1,
+    ) == (False, True, None, None)
+
+    # 3) Merged right before gh pr merge (non-"already merged" error message)
+    def fake_merged_before_merge(cmd, cwd=None, *, timeout=30.0, env=None):
+        sub = list(cmd)[1:3]
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 1, "", "GraphQL: Pull request is in an invalid state for merging"
+        if sub == ["pr", "view"]:
+            return 0, json.dumps({"state": "MERGED"}), ""
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_merged_before_merge)
+    assert dr._approve_and_merge_pr(
+        repo,
+        962,
+        {"state": "OPEN", "mergeStateStatus": "CLEAN"},
+        "audit",
+        gh_env={},
+        max_attempts=1,
+    ) == (True, True, None, None)
+
+
+def test_evaluate_issue_recovers_when_gh_pr_create_already_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    issue_meta = {
+        "number": 970,
+        "title": "Bump fastapi from 0.115.0 to 0.116.0 in /worker",
+        "body": "Update fastapi",
+        "author": {"login": "dependabot[bot]"},
+        "authorAssociation": "NONE",
+        "labels": [{"name": "needs-human-review"}],
+        "state": "OPEN",
+    }
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", lambda *_a, **_kw: (True, "Updated uv"))
+    monkeypatch.setattr(dr, "_get_worktree_changed_files", lambda _wt: ["worker/pyproject.toml"])
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(
+        dr,
+        "detect_breaking_changes",
+        lambda *_a, **_kw: dr.BreakingChangeReport(False, "high", (), (), False, None),
+    )
+
+    # 1) Existing PR is OPEN -> recovers PR #975, approves/merges it, and closes issue #970
+    calls_open: list[list[str]] = []
+
+    def fake_cmd_open(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, "deadbeef" * 5, ""
+            return 0, "", ""
+        calls_open.append(argv)
+        sub = argv[1:3]
+        if argv[:2] == ["gh", "api"] and "/issues/970" in argv[-1]:
+            return 0, json.dumps(issue_meta), ""
+        if sub == ["pr", "create"]:
+            return 1, "", 'a pull request for branch "fix/dependabot-issue-970" into branch "main" already exists'
+        if sub == ["pr", "list"]:
+            return (
+                0,
+                json.dumps(
+                    [{"number": 975, "state": "OPEN", "url": "https://github.com/pmgraham/datagrunt-studio/pull/975"}]
+                ),
+                "",
+            )
+        if sub == ["pr", "view"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "headRefName": "fix/dependabot-issue-970",
+                        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return (
+                0,
+                json.dumps([{"name": "Python worker (pytest + ruff)", "bucket": "pass", "workflow": "CI"}]),
+                "",
+            )
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub in (["issue", "close"], ["issue", "edit"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd_open)
+    res_open = dr._evaluate_and_resolve_single_issue(
+        repo,
+        970,
+        tmp_path,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res_open.action == "merged"
+    assert res_open.merged is True
+    assert res_open.closed is True
+    assert res_open.details["created_pr"] == 975
+    assert any(c[:4] == ["gh", "pr", "merge", "975"] for c in calls_open)
+    assert any(c[:4] == ["gh", "issue", "close", "970"] for c in calls_open)
+
+    # 2) Existing PR is already MERGED -> closes issue #970 and returns merged without calling pr merge
+    calls_merged: list[list[str]] = []
+
+    def fake_cmd_merged(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, "deadbeef" * 5, ""
+            return 0, "", ""
+        calls_merged.append(argv)
+        sub = argv[1:3]
+        if argv[:2] == ["gh", "api"] and "/issues/970" in argv[-1]:
+            return 0, json.dumps(issue_meta), ""
+        if sub == ["pr", "create"]:
+            return 1, "", 'a pull request for branch "fix/dependabot-issue-970" already exists'
+        if sub == ["pr", "list"]:
+            return (
+                0,
+                json.dumps(
+                    [{"number": 976, "state": "MERGED", "url": "https://github.com/pmgraham/datagrunt-studio/pull/976"}]
+                ),
+                "",
+            )
+        if sub in (["issue", "close"], ["issue", "edit"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd_merged)
+    res_merged = dr._evaluate_and_resolve_single_issue(
+        repo,
+        970,
+        tmp_path,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res_merged.action == "merged"
+    assert res_merged.merged is True
+    assert res_merged.closed is True
+    assert res_merged.details["created_pr"] == 976
+    assert any(c[:4] == ["gh", "issue", "close", "970"] for c in calls_merged)
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls_merged)
