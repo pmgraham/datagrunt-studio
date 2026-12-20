@@ -71,6 +71,7 @@ _RECENT_PORTS: set[int] = set()
 _LABEL_LOCK = threading.Lock()
 _ENSURED_LABELS: set[tuple[str, str]] = set()
 _GIT_REPO_LOCK = threading.Lock()
+_ENV_LOCK = threading.Lock()
 
 _SCRUBBED_ENV_VARS: Final[tuple[str, ...]] = (
     "SITE_TOKEN",
@@ -134,11 +135,11 @@ _PYTEST_LINE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"^(FAILED|ERROR|SKIPPED)\s+([^\s]+?\.py::\S+)")
 _TITLE_BUMP_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s,;]+)\s+to\s+([^\s,;]+)",
+    r"(?:bumps?|updates?|upgrades?)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s,;]+)\s+to\s+([^\s,;]+)",
     re.IGNORECASE,
 )
 _TITLE_BUMP_IN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+([^\s,;]+)",
+    r"(?:bumps?|updates?|upgrades?)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+([^\s,;]+)",
     re.IGNORECASE,
 )
 _BODY_BUMPS_RE: Final[re.Pattern[str]] = re.compile(
@@ -618,21 +619,42 @@ def parse_dependency_update(title: str, body: str, changed_files: Sequence[str])
     match = _TITLE_BUMP_RE.search(title_str)
     if match is not None:
         package = match.group(1).strip("`\"' ")
-        from_version = match.group(2).strip("`\"' ")
-        to_version = match.group(3).strip("`\"' ")
+        from_version = match.group(2).strip("`\"' ").rstrip(".")
+        to_version = match.group(3).strip("`\"' ").rstrip(".")
     else:
         body_match = _BODY_BUMPS_RE.search(body_str)
         if body_match is not None:
             package = body_match.group(1).strip("`\"' ")
-            from_version = body_match.group(2).strip("`\"' ")
-            to_version = body_match.group(3).strip("`\"' ")
+            from_version = body_match.group(2).strip("`\"' ").rstrip(".")
+            to_version = body_match.group(3).strip("`\"' ").rstrip(".")
         else:
             to_match = _TITLE_BUMP_IN_RE.search(title_str)
             if to_match is not None:
                 package = to_match.group(1).strip("`\"' ")
-                to_version = to_match.group(2).strip("`\"' ")
+                to_version = to_match.group(2).strip("`\"' ").rstrip(".")
+
+    if not package:
+        body_title_match = _TITLE_BUMP_RE.search(body_str)
+        if body_title_match is not None:
+            package = body_title_match.group(1).strip("`\"' ")
+            from_version = body_title_match.group(2).strip("`\"' ").rstrip(".")
+            to_version = body_title_match.group(3).strip("`\"' ").rstrip(".")
+        else:
+            body_to_match = _TITLE_BUMP_IN_RE.search(body_str)
+            if body_to_match is not None:
+                package = body_to_match.group(1).strip("`\"' ")
+                to_version = body_to_match.group(2).strip("`\"' ").rstrip(".")
 
     bump_type = _classify_bump(from_version, to_version)
+    body_bumps = list(_BODY_BUMPS_RE.finditer(body_str))
+    if len(body_bumps) > 1 and bump_type != "major":
+        for bm in body_bumps:
+            b_from = bm.group(2).strip("`\"' ").rstrip(".")
+            b_to = bm.group(3).strip("`\"' ").rstrip(".")
+            if _classify_bump(b_from, b_to) == "major":
+                bump_type = "major"
+                break
+
     return DependencyUpdate(
         package=package,
         from_version=from_version,
@@ -776,7 +798,11 @@ def _check_workflow_files(repo_dir: Path, diff_text: str) -> tuple[list[str], li
 
 def resolve_model_chain(raw_env: str | None = None) -> tuple[str, ...]:
     """Return ordered Antigravity models (primary gemini-4-hydrogen, fallback gemini-4-neon)."""
-    source = raw_env if raw_env is not None else os.getenv("ANTIGRAVITY_MODELS", "")
+    if raw_env is not None:
+        source = raw_env
+    else:
+        with _ENV_LOCK:
+            source = os.getenv("ANTIGRAVITY_MODELS", "")
     parsed = tuple(part.strip() for part in source.split(",") if part.strip())
     return parsed or _DEFAULT_MODELS
 
@@ -790,13 +816,14 @@ def is_retryable_model_error(exc: BaseException) -> bool:
 def scrub_sensitive_env() -> list[str]:
     """Remove repository tokens and git auth headers from os.environ before Antigravity SDK launch."""
     removed: list[str] = []
-    for key in _SCRUBBED_ENV_VARS:
-        if os.environ.pop(key, None) is not None:
-            removed.append(key)
-    for key in list(os.environ.keys()):
-        if key.startswith("GIT_CONFIG_"):
-            os.environ.pop(key, None)
-            removed.append(key)
+    with _ENV_LOCK:
+        for key in _SCRUBBED_ENV_VARS:
+            if os.environ.pop(key, None) is not None:
+                removed.append(key)
+        for key in list(os.environ.keys()):
+            if key.startswith("GIT_CONFIG_"):
+                os.environ.pop(key, None)
+                removed.append(key)
     return removed
 
 
@@ -993,9 +1020,10 @@ async def _run_ai_breaking_change_review(
             f"--- GIT DIFF ---\n{diff_text[:_MAX_DIFF_CHARS]}"
         )
 
-        use_vertex = os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
-        gcp_project = os.getenv("GCP_PROJECT")
-        gcp_location = os.getenv("GCP_LOCATION", "us-central1")
+        with _ENV_LOCK:
+            use_vertex = os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
+            gcp_project = os.getenv("GCP_PROJECT")
+            gcp_location = os.getenv("GCP_LOCATION", "us-central1")
         model_chain = tuple(models) if models is not None else resolve_model_chain()
 
         last_exc: Exception | None = None
@@ -1025,7 +1053,8 @@ async def _run_ai_breaking_change_review(
 
 
 def _has_ai_credentials() -> bool:
-    return bool(os.getenv("GEMINI_API_KEY")) or os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
+    with _ENV_LOCK:
+        return bool(os.getenv("GEMINI_API_KEY")) or os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
 
 
 def detect_breaking_changes(
@@ -1233,7 +1262,8 @@ def _allocate_loopback_port() -> int:
 
 
 def _clean_uv_env() -> dict[str, str]:
-    env = dict(os.environ)
+    with _ENV_LOCK:
+        env = dict(os.environ)
     env.pop("VIRTUAL_ENV", None)
     return env
 
@@ -1470,7 +1500,8 @@ def compare_before_after_snapshots(
 
 
 def _capture_gh_env() -> dict[str, str]:
-    return dict(os.environ)
+    with _ENV_LOCK:
+        return dict(os.environ)
 
 
 def _gh_json(args: Sequence[str], *, gh_env: Mapping[str, str] | None = None) -> object:
@@ -1661,8 +1692,17 @@ def _check_pr_ci_status(
     if checks == []:
         return "empty", "No CI checks reported yet"
 
-    failing = [c.get("name", "?") for c in checks if isinstance(c, dict) and c.get("bucket") in {"fail", "cancel"}]
-    if failing:
+    failing_checks = [c for c in checks if isinstance(c, dict) and c.get("bucket") in {"fail", "cancel"}]
+    if failing_checks:
+        failing = [c.get("name", "?") for c in failing_checks]
+        if any(isinstance(c, dict) and "workflow" in c for c in checks):
+            has_failing_ci_check = any(
+                str(c.get("workflow") or "").strip().lower() in _CI_WORKFLOW_NAMES
+                or str(c.get("name") or "").strip() in _CI_CHECK_NAMES
+                for c in failing_checks
+            )
+            if not has_failing_ci_check:
+                return "fail", f"Failing non-CI checks: {', '.join(str(x) for x in failing)}"
         return "fail", f"Failing CI checks: {', '.join(str(x) for x in failing)}"
 
     if require_ci_workflow and any(isinstance(c, dict) and "workflow" in c for c in checks):
@@ -2121,23 +2161,28 @@ def _approve_and_merge_pr(
             )
             head_oid = str(current_meta.get("headRefOid") or pr_meta.get("headRefOid") or "").strip()
 
-        if merge_state == "DIRTY" and is_trusted_dependabot_pr(pr_meta, repo)[0] and head_oid:
-            dirty_status, dirty_result = _handle_dirty_dependabot_pr(
-                repo,
-                pr_number,
-                head_oid,
-                approved=approved,
-                approval_note=approval_note,
-                start=start,
-                attempt=attempt,
-                max_attempts=max_attempts,
-                max_total_seconds=max_total_seconds,
-                gh_env=gh_env,
-            )
-            if dirty_status == "retry":
-                continue
-            assert dirty_result is not None
-            return dirty_result
+        is_issue_fix_branch = bool(effective_head_branch and effective_head_branch.startswith("fix/dependabot-issue-"))
+
+        if merge_state == "DIRTY":
+            if is_issue_fix_branch:
+                return approved, False, approval_note, "ISSUE_PR_CONFLICT"
+            if is_trusted_dependabot_pr(pr_meta, repo)[0] and head_oid:
+                dirty_status, dirty_result = _handle_dirty_dependabot_pr(
+                    repo,
+                    pr_number,
+                    head_oid,
+                    approved=approved,
+                    approval_note=approval_note,
+                    start=start,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    max_total_seconds=max_total_seconds,
+                    gh_env=gh_env,
+                )
+                if dirty_status == "retry":
+                    continue
+                assert dirty_result is not None
+                return dirty_result
 
         did_update_branch = False
 
@@ -2151,27 +2196,27 @@ def _approve_and_merge_pr(
             if rc_upd != 0:
                 if "already" in upd_msg or "up to date" in upd_msg:
                     pass
-                elif (
-                    ("conflict" in upd_msg or "cannot be cleanly" in upd_msg)
-                    and is_trusted_dependabot_pr(pr_meta, repo)[0]
-                    and head_oid
-                ):
-                    dirty_status, dirty_result = _handle_dirty_dependabot_pr(
-                        repo,
-                        pr_number,
-                        head_oid,
-                        approved=approved,
-                        approval_note=approval_note,
-                        start=start,
-                        attempt=attempt,
-                        max_attempts=max_attempts,
-                        max_total_seconds=max_total_seconds,
-                        gh_env=gh_env,
-                    )
-                    if dirty_status == "retry":
-                        continue
-                    assert dirty_result is not None
-                    return dirty_result
+                elif "conflict" in upd_msg or "cannot be cleanly" in upd_msg:
+                    if is_issue_fix_branch:
+                        return approved, False, approval_note, "ISSUE_PR_CONFLICT"
+                    if is_trusted_dependabot_pr(pr_meta, repo)[0] and head_oid:
+                        dirty_status, dirty_result = _handle_dirty_dependabot_pr(
+                            repo,
+                            pr_number,
+                            head_oid,
+                            approved=approved,
+                            approval_note=approval_note,
+                            start=start,
+                            attempt=attempt,
+                            max_attempts=max_attempts,
+                            max_total_seconds=max_total_seconds,
+                            gh_env=gh_env,
+                        )
+                        if dirty_status == "retry":
+                            continue
+                        assert dirty_result is not None
+                        return dirty_result
+                    return approved, False, approval_note, f"Failed to update BEHIND branch: {err_upd or out_upd}"
                 elif (
                     attempt < max_attempts
                     and (time.monotonic() - start) < max_total_seconds
@@ -2570,7 +2615,9 @@ def _verify_and_merge_pr_core(
 
     if base_merge_conflict:
         head_oid = str(pr_meta_raw.get("headRefOid") or "").strip()
-        if not dry_run and head_oid:
+        pr_head_branch = str(pr_meta_raw.get("headRefName") or "").strip()
+        is_issue_fix_pr = pr_head_branch.startswith("fix/dependabot-issue-")
+        if not dry_run and head_oid and not is_issue_fix_pr:
             _, dirty_result = _handle_dirty_dependabot_pr(
                 repo,
                 pr_number,
@@ -2613,7 +2660,7 @@ def _verify_and_merge_pr_core(
                 details={"approval_note": dirty_result[2], "update": asdict(update)},
             )
         conflict_summary = f"Merge conflict with {base_ref}: {base_merge_error}".strip()
-        if not dry_run:
+        if not dry_run and not is_issue_fix_pr:
             _post_pr_block(
                 repo,
                 pr_number,
@@ -2712,8 +2759,9 @@ def _verify_and_merge_pr_core(
                     summary="Requested @dependabot rebase due to merge conflict",
                     details={"approval_note": approval_note, "update": asdict(update)},
                 )
-            err_comment = f"{audit_body}\n\n**Merge Blocked:** {merge_err}"
-            _post_pr_block(repo, pr_number, err_comment, gh_env=gh_env)
+            if merge_err != "ISSUE_PR_CONFLICT":
+                err_comment = f"{audit_body}\n\n**Merge Blocked:** {merge_err}"
+                _post_pr_block(repo, pr_number, err_comment, gh_env=gh_env)
             return ResolutionResult(
                 kind="pr",
                 number=pr_number,
@@ -3085,6 +3133,377 @@ def _get_worktree_changed_files(wt_path: Path) -> list[str]:
     return changed
 
 
+def _is_issue_pr_conflict_result(res: ResolutionResult) -> bool:
+    if res.action != "blocked":
+        return False
+    summary = res.summary or ""
+    return "Merge conflict" in summary or "ISSUE_PR_CONFLICT" in summary or "DIRTY" in summary
+
+
+def _build_verify_and_push_issue_branch(
+    repo: str,
+    issue_number: int,
+    repo_dir: Path,
+    branch_name: str,
+    update: DependencyUpdate,
+    body: str,
+    *,
+    dry_run: bool,
+    use_ai: bool,
+    gh_env: Mapping[str, str],
+    force_push: bool = False,
+) -> tuple[ResolutionResult | None, str]:
+    """Apply deterministic update on fresh origin/main, verify zero-loss, commit, and push branch."""
+    with tempfile.TemporaryDirectory(prefix=f"dg-issue-{issue_number}-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        before_wt = tmp_path / "before"
+        after_wt = tmp_path / "after"
+
+        try:
+            with _GIT_REPO_LOCK:
+                if force_push:
+                    run_command(
+                        ["git", "fetch", "origin", f"+refs/heads/{branch_name}:refs/remotes/origin/{branch_name}"],
+                        cwd=repo_dir,
+                        timeout=60.0,
+                        env=gh_env,
+                    )
+                rc_fetch, _, _ = run_command(["git", "fetch", "origin", "main"], cwd=repo_dir, timeout=60.0, env=gh_env)
+                base_sha = ""
+                if rc_fetch == 0:
+                    rc_sha, resolved_sha, _ = run_command(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir)
+                    if rc_sha == 0 and resolved_sha:
+                        base_sha = resolved_sha
+                if not base_sha:
+                    rc_head, resolved_head, _ = run_command(["git", "rev-parse", "HEAD"], cwd=repo_dir)
+                    if rc_head == 0 and resolved_head:
+                        base_sha = resolved_head
+                if not base_sha:
+                    base_sha = "FETCH_HEAD" if rc_fetch == 0 else "HEAD"
+
+                _create_isolated_worktree(repo_dir, before_wt, base_sha)
+                _create_isolated_worktree(repo_dir, after_wt, base_sha, branch_name=branch_name)
+
+            applied, apply_msg = _apply_deterministic_issue_update(after_wt, update, repo=repo, gh_env=gh_env)
+            if not applied:
+                if not dry_run:
+                    _post_issue_block(
+                        repo,
+                        issue_number,
+                        f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n- {apply_msg}",
+                        gh_env=gh_env,
+                    )
+                return (
+                    ResolutionResult(
+                        kind="issue",
+                        number=issue_number,
+                        action="blocked",
+                        approved=False,
+                        merged=False,
+                        closed=False,
+                        summary=apply_msg,
+                        details={"update": asdict(update)},
+                    ),
+                    "",
+                )
+
+            changed_files = _get_worktree_changed_files(after_wt)
+            if not changed_files and update.ecosystem == "uv":
+                uv_diag = (
+                    f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n"
+                    f"No tracked files in `worker/pyproject.toml` changed after updating `{update.package}` "
+                    "(transitive dependency or existing constraint already satisfied while `worker/uv.lock` "
+                    "is gitignored)."
+                )
+                if not dry_run:
+                    _post_issue_block(repo, issue_number, uv_diag, gh_env=gh_env)
+                return (
+                    ResolutionResult(
+                        kind="issue",
+                        number=issue_number,
+                        action="blocked",
+                        approved=False,
+                        merged=False,
+                        closed=False,
+                        summary=(
+                            f"No tracked files in worker/pyproject.toml changed for {update.package} "
+                            "(transitive dependency or constraint already satisfied while worker/uv.lock is gitignored)"
+                        ),
+                        details={"update": asdict(update), "changed_files": []},
+                    ),
+                    "",
+                )
+
+            contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
+            if not contained:
+                reason = f"Update touched disallowed paths for {update.ecosystem}: {', '.join(violations)}"
+                if not dry_run:
+                    _post_issue_block(repo, issue_number, reason, gh_env=gh_env)
+                return ResolutionResult("issue", issue_number, "blocked", False, False, False, reason, {}), ""
+
+            before_snap, after_snap = _capture_before_after_snapshots(before_wt, after_wt, run_smoke=True)
+            loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
+
+            _, diff_text, _ = run_command(["git", "diff"], cwd=after_wt, timeout=60.0)
+            breaking_report = detect_breaking_changes(update, body, diff_text, after_wt, use_ai=use_ai)
+
+            if loss_report.has_functional_loss or breaking_report.has_breaking_changes:
+                comment = _format_audit_comment(
+                    kind="issue",
+                    number=issue_number,
+                    update=update,
+                    loss_report=loss_report,
+                    breaking_report=breaking_report,
+                )
+                if not dry_run:
+                    _post_issue_block(repo, issue_number, comment, gh_env=gh_env)
+                return (
+                    ResolutionResult(
+                        kind="issue",
+                        number=issue_number,
+                        action="blocked",
+                        approved=False,
+                        merged=False,
+                        closed=False,
+                        summary="; ".join(loss_report.reasons + breaking_report.reasons)
+                        or "Blocked by verification gate",
+                        details={"loss_report": asdict(loss_report), "breaking_report": asdict(breaking_report)},
+                    ),
+                    "",
+                )
+
+            if dry_run:
+                return (
+                    ResolutionResult(
+                        kind="issue",
+                        number=issue_number,
+                        action="dry-run-ready",
+                        approved=False,
+                        merged=False,
+                        closed=False,
+                        summary=f"Dry-run verified fix for issue #{issue_number}: {apply_msg}",
+                        details={"update": asdict(update), "changed_files": changed_files},
+                    ),
+                    "",
+                )
+
+            rc_add, _, err_add = run_command(["git", "add", "--", *changed_files], cwd=after_wt)
+            if rc_add != 0:
+                raise RuntimeError(f"git add failed: {err_add}")
+            commit_msg = f"fix(deps): resolve dependabot issue #{issue_number} ({update.package})"
+            rc_cm, _, err_cm = run_command(
+                [
+                    "git",
+                    "-c",
+                    "user.name=github-actions[bot]",
+                    "-c",
+                    "user.email=github-actions[bot]@users.noreply.github.com",
+                    "commit",
+                    "-m",
+                    commit_msg,
+                ],
+                cwd=after_wt,
+            )
+            if rc_cm != 0:
+                raise RuntimeError(f"git commit failed: {err_cm}")
+            if force_push:
+                rc_push, _, err_push = run_command(
+                    [
+                        "git",
+                        "-c",
+                        "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+                        "push",
+                        "--force-with-lease",
+                        "-u",
+                        "origin",
+                        branch_name,
+                    ],
+                    cwd=after_wt,
+                    timeout=60.0,
+                    env=gh_env,
+                )
+            else:
+                # Delete any stale remote branch first (safe: _find_matching_dependabot_pr verified no open/merged PR).
+                run_command(
+                    ["git", "push", "origin", "--delete", branch_name],
+                    cwd=after_wt,
+                    timeout=30.0,
+                    env=gh_env,
+                )
+                rc_push, _, err_push = run_command(
+                    ["git", "push", "-u", "origin", branch_name],
+                    cwd=after_wt,
+                    timeout=60.0,
+                    env=gh_env,
+                )
+            if rc_push != 0:
+                raise RuntimeError(f"git push failed: {err_push}")
+        finally:
+            with _GIT_REPO_LOCK:
+                _remove_worktree(repo_dir, before_wt)
+                _remove_worktree(repo_dir, after_wt)
+
+    pr_body = (
+        f"Automated dependency update resolving #{issue_number}.\n\n"
+        f"Closes #{issue_number}\n\n"
+        + _format_audit_comment(
+            kind="issue",
+            number=issue_number,
+            update=update,
+            loss_report=loss_report,
+            breaking_report=breaking_report,
+        )
+    )
+    return None, pr_body
+
+
+def _rebuild_and_retry_issue_pr_merge(
+    repo: str,
+    issue_number: int,
+    pr_number: int,
+    repo_dir: Path,
+    branch_name: str,
+    update: DependencyUpdate,
+    issue_meta: Mapping[str, object],
+    body: str,
+    *,
+    use_ai: bool,
+    merge_lock: threading.Lock,
+    gh_env: Mapping[str, str],
+    is_existing_pr: bool,
+    pr_state: str = "OPEN",
+    max_rebuilds: int = 2,
+) -> ResolutionResult:
+    """Rebuild a conflicting fix/dependabot-issue-* PR from fresh origin/main and retry merge."""
+    approved = False
+    approval_note: str | None = None
+    merge_err: str | None = None
+    rebuilds_done = 0
+
+    for rebuild_num in range(1, max_rebuilds + 1):
+        rebuilds_done = rebuild_num
+        early_result, rebuilt_pr_body = _build_verify_and_push_issue_branch(
+            repo,
+            issue_number,
+            repo_dir,
+            branch_name,
+            update,
+            body,
+            dry_run=False,
+            use_ai=use_ai,
+            gh_env=gh_env,
+            force_push=True,
+        )
+        if early_result is not None:
+            return early_result
+
+        with merge_lock:
+            refreshed_meta = _gh_json(
+                [
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "state,mergeStateStatus,headRefName,headRefOid,labels",
+                ],
+                gh_env=gh_env,
+            )
+            approved, merged, approval_note, merge_err = _approve_and_merge_pr(
+                repo,
+                pr_number,
+                refreshed_meta if isinstance(refreshed_meta, Mapping) else {},
+                rebuilt_pr_body,
+                gh_env=gh_env,
+                expect_checks=True,
+                head_branch=branch_name,
+            )
+            if merged:
+                run_command(
+                    [
+                        "gh",
+                        "issue",
+                        "close",
+                        str(issue_number),
+                        "--repo",
+                        repo,
+                        "--comment",
+                        f"Resolved and merged via PR #{pr_number}.",
+                    ],
+                    env=gh_env,
+                )
+                if _has_label(issue_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+                    _remove_label_best_effort(repo, "issue", issue_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
+                if isinstance(refreshed_meta, Mapping) and _has_label(refreshed_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+                    _remove_label_best_effort(repo, "pr", pr_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
+                if is_existing_pr:
+                    return ResolutionResult(
+                        kind="issue",
+                        number=issue_number,
+                        action="merged",
+                        approved=approved,
+                        merged=True,
+                        closed=True,
+                        summary=f"Rebuilt, verified, and merged existing PR #{pr_number} closing issue #{issue_number}",
+                        details={
+                            "linked_pr": pr_number,
+                            "pr_state": pr_state,
+                            "approval_note": approval_note,
+                            "update": asdict(update),
+                            "conflict_rebuilds": rebuild_num,
+                        },
+                    )
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="merged",
+                    approved=approved,
+                    merged=True,
+                    closed=True,
+                    summary=f"Created, rebuilt, verified, and merged PR #{pr_number} closing issue #{issue_number}",
+                    details={
+                        "created_pr": pr_number,
+                        "approval_note": approval_note,
+                        "update": asdict(update),
+                        "conflict_rebuilds": rebuild_num,
+                    },
+                )
+
+            if merge_err != "ISSUE_PR_CONFLICT" or rebuild_num >= max_rebuilds:
+                break
+
+    if merge_err == "ISSUE_PR_CONFLICT":
+        block_prefix = f"PR #{pr_number} still has merge conflicts after {rebuilds_done} rebuild(s)"
+    elif is_existing_pr:
+        block_prefix = f"Existing PR #{pr_number} could not be merged"
+    else:
+        block_prefix = f"Opened PR #{pr_number}, but merge was blocked"
+
+    _post_issue_block(
+        repo,
+        issue_number,
+        f"{block_prefix}: {merge_err}",
+        gh_env=gh_env,
+    )
+    details: dict[str, object] = {"approval_note": approval_note, "conflict_rebuilds": rebuilds_done}
+    if is_existing_pr:
+        details["linked_pr"] = pr_number
+        details["pr_state"] = pr_state
+    else:
+        details["created_pr"] = pr_number
+    return ResolutionResult(
+        kind="issue",
+        number=issue_number,
+        action="blocked",
+        approved=approved,
+        merged=False,
+        closed=False,
+        summary=merge_err or f"PR #{pr_number} could not be merged",
+        details=details,
+    )
+
+
 def _evaluate_and_resolve_single_issue(
     repo: str,
     issue_number: int,
@@ -3238,6 +3657,35 @@ def _evaluate_and_resolve_single_issue(
                     summary=f"Verified and merged existing PR #{pr_num} closing issue #{issue_number}",
                     details={"linked_pr": pr_num, "pr_state": pr_state, **pr_res.details},
                 )
+            if _is_issue_pr_conflict_result(pr_res):
+                rebuild_update = update
+                if rebuild_update.ecosystem == "unknown":
+                    pr_files = _extract_pr_changed_files(pr_meta_raw)
+                    if pr_files:
+                        inferred_from_pr = _infer_ecosystem_from_files(pr_files, title, body)
+                        if inferred_from_pr != "unknown":
+                            rebuild_update = DependencyUpdate(
+                                package=rebuild_update.package,
+                                from_version=rebuild_update.from_version,
+                                to_version=rebuild_update.to_version,
+                                ecosystem=inferred_from_pr,
+                                bump_type=rebuild_update.bump_type,
+                            )
+                return _rebuild_and_retry_issue_pr_merge(
+                    repo,
+                    issue_number,
+                    pr_num,
+                    repo_dir,
+                    f"fix/dependabot-issue-{issue_number}",
+                    rebuild_update,
+                    issue_meta,
+                    body,
+                    use_ai=use_ai,
+                    merge_lock=merge_lock,
+                    gh_env=gh_env,
+                    is_existing_pr=True,
+                    pr_state=pr_state,
+                )
             _post_issue_block(
                 repo,
                 issue_number,
@@ -3299,157 +3747,21 @@ def _evaluate_and_resolve_single_issue(
         )
 
     branch_name = f"fix/dependabot-issue-{issue_number}"
-    with tempfile.TemporaryDirectory(prefix=f"dg-issue-{issue_number}-") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        before_wt = tmp_path / "before"
-        after_wt = tmp_path / "after"
-
-        try:
-            with _GIT_REPO_LOCK:
-                rc_fetch, _, _ = run_command(["git", "fetch", "origin", "main"], cwd=repo_dir, timeout=60.0, env=gh_env)
-                base_sha = ""
-                if rc_fetch == 0:
-                    rc_sha, resolved_sha, _ = run_command(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir)
-                    if rc_sha == 0 and resolved_sha:
-                        base_sha = resolved_sha
-                if not base_sha:
-                    rc_head, resolved_head, _ = run_command(["git", "rev-parse", "HEAD"], cwd=repo_dir)
-                    if rc_head == 0 and resolved_head:
-                        base_sha = resolved_head
-                if not base_sha:
-                    base_sha = "FETCH_HEAD" if rc_fetch == 0 else "HEAD"
-
-                _create_isolated_worktree(repo_dir, before_wt, base_sha)
-                _create_isolated_worktree(repo_dir, after_wt, base_sha, branch_name=branch_name)
-
-            applied, apply_msg = _apply_deterministic_issue_update(after_wt, update, repo=repo, gh_env=gh_env)
-            if not applied:
-                if not dry_run:
-                    _post_issue_block(
-                        repo,
-                        issue_number,
-                        f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n- {apply_msg}",
-                        gh_env=gh_env,
-                    )
-                return ResolutionResult(
-                    kind="issue",
-                    number=issue_number,
-                    action="blocked",
-                    approved=False,
-                    merged=False,
-                    closed=False,
-                    summary=apply_msg,
-                    details={"update": asdict(update)},
-                )
-
-            changed_files = _get_worktree_changed_files(after_wt)
-            if not changed_files and update.ecosystem == "uv":
-                uv_diag = (
-                    f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n"
-                    f"No tracked files in `worker/pyproject.toml` changed after updating `{update.package}` "
-                    "(transitive dependency or existing constraint already satisfied while `worker/uv.lock` "
-                    "is gitignored)."
-                )
-                if not dry_run:
-                    _post_issue_block(repo, issue_number, uv_diag, gh_env=gh_env)
-                return ResolutionResult(
-                    kind="issue",
-                    number=issue_number,
-                    action="blocked",
-                    approved=False,
-                    merged=False,
-                    closed=False,
-                    summary=(
-                        f"No tracked files in worker/pyproject.toml changed for {update.package} "
-                        "(transitive dependency or constraint already satisfied while worker/uv.lock is gitignored)"
-                    ),
-                    details={"update": asdict(update), "changed_files": []},
-                )
-
-            contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
-            if not contained:
-                reason = f"Update touched disallowed paths for {update.ecosystem}: {', '.join(violations)}"
-                if not dry_run:
-                    _post_issue_block(repo, issue_number, reason, gh_env=gh_env)
-                return ResolutionResult("issue", issue_number, "blocked", False, False, False, reason, {})
-
-            before_snap, after_snap = _capture_before_after_snapshots(before_wt, after_wt, run_smoke=True)
-            loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
-
-            _, diff_text, _ = run_command(["git", "diff"], cwd=after_wt, timeout=60.0)
-            breaking_report = detect_breaking_changes(update, body, diff_text, after_wt, use_ai=use_ai)
-
-            if loss_report.has_functional_loss or breaking_report.has_breaking_changes:
-                comment = _format_audit_comment(
-                    kind="issue",
-                    number=issue_number,
-                    update=update,
-                    loss_report=loss_report,
-                    breaking_report=breaking_report,
-                )
-                if not dry_run:
-                    _post_issue_block(repo, issue_number, comment, gh_env=gh_env)
-                return ResolutionResult(
-                    kind="issue",
-                    number=issue_number,
-                    action="blocked",
-                    approved=False,
-                    merged=False,
-                    closed=False,
-                    summary="; ".join(loss_report.reasons + breaking_report.reasons) or "Blocked by verification gate",
-                    details={"loss_report": asdict(loss_report), "breaking_report": asdict(breaking_report)},
-                )
-
-            if dry_run:
-                return ResolutionResult(
-                    kind="issue",
-                    number=issue_number,
-                    action="dry-run-ready",
-                    approved=False,
-                    merged=False,
-                    closed=False,
-                    summary=f"Dry-run verified fix for issue #{issue_number}: {apply_msg}",
-                    details={"update": asdict(update), "changed_files": changed_files},
-                )
-
-            rc_add, _, err_add = run_command(["git", "add", "--", *changed_files], cwd=after_wt)
-            if rc_add != 0:
-                raise RuntimeError(f"git add failed: {err_add}")
-            commit_msg = f"fix(deps): resolve dependabot issue #{issue_number} ({update.package})"
-            rc_cm, _, err_cm = run_command(["git", "commit", "-m", commit_msg], cwd=after_wt)
-            if rc_cm != 0:
-                raise RuntimeError(f"git commit failed: {err_cm}")
-            # Delete any stale remote branch first (safe: _find_matching_dependabot_pr verified no open/merged PR).
-            run_command(
-                ["git", "push", "origin", "--delete", branch_name],
-                cwd=after_wt,
-                timeout=30.0,
-                env=gh_env,
-            )
-            rc_push, _, err_push = run_command(
-                ["git", "push", "-u", "origin", branch_name],
-                cwd=after_wt,
-                timeout=60.0,
-                env=gh_env,
-            )
-            if rc_push != 0:
-                raise RuntimeError(f"git push failed: {err_push}")
-        finally:
-            with _GIT_REPO_LOCK:
-                _remove_worktree(repo_dir, before_wt)
-                _remove_worktree(repo_dir, after_wt)
-
-    pr_body = (
-        f"Automated dependency update resolving #{issue_number}.\n\n"
-        f"Closes #{issue_number}\n\n"
-        + _format_audit_comment(
-            kind="issue",
-            number=issue_number,
-            update=update,
-            loss_report=loss_report,
-            breaking_report=breaking_report,
-        )
+    early_result, pr_body = _build_verify_and_push_issue_branch(
+        repo,
+        issue_number,
+        repo_dir,
+        branch_name,
+        update,
+        body,
+        dry_run=dry_run,
+        use_ai=use_ai,
+        gh_env=gh_env,
+        force_push=False,
     )
+    if early_result is not None:
+        return early_result
+
     rc_pr, out_pr, err_pr = run_command(
         [
             "gh",
@@ -3477,9 +3789,18 @@ def _evaluate_and_resolve_single_issue(
         raise RuntimeError(f"Could not parse PR number from gh pr create output: {out_pr}")
     created_pr_num = int(pr_match.group(1))
 
+    hit_issue_conflict = False
     with merge_lock:
         created_meta = _gh_json(
-            ["pr", "view", str(created_pr_num), "--repo", repo, "--json", "mergeStateStatus,headRefName,headRefOid"],
+            [
+                "pr",
+                "view",
+                str(created_pr_num),
+                "--repo",
+                repo,
+                "--json",
+                "state,mergeStateStatus,headRefName,headRefOid",
+            ],
             gh_env=gh_env,
         )
         approved, merged, approval_note, merge_err = _approve_and_merge_pr(
@@ -3492,38 +3813,58 @@ def _evaluate_and_resolve_single_issue(
             head_branch=branch_name,
         )
         if not merged:
-            _post_issue_block(
-                repo,
-                issue_number,
-                f"Opened PR #{created_pr_num}, but merge was blocked: {merge_err}",
-                gh_env=gh_env,
-            )
-            return ResolutionResult(
-                kind="issue",
-                number=issue_number,
-                action="blocked",
-                approved=approved,
-                merged=False,
-                closed=False,
-                summary=merge_err or f"Created PR #{created_pr_num} could not be merged",
-                details={"created_pr": created_pr_num, "approval_note": approval_note},
-            )
+            if merge_err == "ISSUE_PR_CONFLICT":
+                hit_issue_conflict = True
+            else:
+                _post_issue_block(
+                    repo,
+                    issue_number,
+                    f"Opened PR #{created_pr_num}, but merge was blocked: {merge_err}",
+                    gh_env=gh_env,
+                )
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="blocked",
+                    approved=approved,
+                    merged=False,
+                    closed=False,
+                    summary=merge_err or f"Created PR #{created_pr_num} could not be merged",
+                    details={"created_pr": created_pr_num, "approval_note": approval_note},
+                )
 
-        run_command(
-            [
-                "gh",
-                "issue",
-                "close",
-                str(issue_number),
-                "--repo",
-                repo,
-                "--comment",
-                f"Resolved and merged via PR #{created_pr_num}.",
-            ],
-            env=gh_env,
+        if not hit_issue_conflict:
+            run_command(
+                [
+                    "gh",
+                    "issue",
+                    "close",
+                    str(issue_number),
+                    "--repo",
+                    repo,
+                    "--comment",
+                    f"Resolved and merged via PR #{created_pr_num}.",
+                ],
+                env=gh_env,
+            )
+            if _has_label(issue_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+                _remove_label_best_effort(repo, "issue", issue_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
+
+    if hit_issue_conflict:
+        return _rebuild_and_retry_issue_pr_merge(
+            repo,
+            issue_number,
+            created_pr_num,
+            repo_dir,
+            branch_name,
+            update,
+            issue_meta,
+            body,
+            use_ai=use_ai,
+            merge_lock=merge_lock,
+            gh_env=gh_env,
+            is_existing_pr=False,
         )
-        if _has_label(issue_meta, _NEEDS_HUMAN_REVIEW_LABEL):
-            _remove_label_best_effort(repo, "issue", issue_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env)
 
     return ResolutionResult(
         kind="issue",
