@@ -31,7 +31,7 @@ try:
 except ImportError:
     pass
 
-_DEFAULT_MODELS: Final[tuple[str, ...]] = ("gemini-4-hydrogen", "gemini-4-neon")
+_DEFAULT_MODELS: Final[tuple[str, ...]] = ("gemini-helium", "gemini-4-neon")
 _RETRYABLE_ERROR_MARKERS: Final[tuple[str, ...]] = (
     "429",
     "resource_exhausted",
@@ -796,7 +796,7 @@ def _check_workflow_files(repo_dir: Path, diff_text: str) -> tuple[list[str], li
 
 
 def resolve_model_chain(raw_env: str | None = None) -> tuple[str, ...]:
-    """Return ordered Antigravity models (primary gemini-4-hydrogen, fallback gemini-4-neon)."""
+    """Return ordered Antigravity models (primary gemini-helium, fallback gemini-4-neon)."""
     if raw_env is not None:
         source = raw_env
     else:

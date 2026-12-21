@@ -151,6 +151,7 @@ func TestListModelsPrioritizesGemini4Models(t *testing.T) {
 			{"name":"models/gemini-4-neon","displayName":"Gemini 4 Neon","supportedGenerationMethods":["generateContent"]},
 			{"name":"models/gemini-4-carbon","displayName":"Gemini 4 Carbon","supportedGenerationMethods":["generateContent"]},
 			{"name":"models/gemini-4-hydrogen","displayName":"Gemini 4 Hydrogen","supportedGenerationMethods":["generateContent"]},
+			{"name":"models/gemini-helium","displayName":"Gemini Helium","supportedGenerationMethods":["generateContent"]},
 			{"name":"models/gemini-3.8-flash-tts","displayName":"TTS","supportedGenerationMethods":["generateContent"]}
 		]}`))
 	}))
@@ -161,11 +162,14 @@ func TestListModelsPrioritizesGemini4Models(t *testing.T) {
 	_ = store.Set("gemini", "test-key-1234567890")
 
 	models := store.ListModels(context.Background(), "gemini")
-	if len(models) != 3 {
-		t.Fatalf("expected 3 filtered Gemini 4 models, got %+v", models)
+	if len(models) != 4 {
+		t.Fatalf("expected 4 filtered Gemini models, got %+v", models)
 	}
-	if models[0].ID != "gemini-4-hydrogen" || models[1].ID != "gemini-4-carbon" || models[2].ID != "gemini-4-neon" {
+	if models[0].ID != "gemini-helium" || models[1].ID != "gemini-4-hydrogen" || models[2].ID != "gemini-4-carbon" || models[3].ID != "gemini-4-neon" {
 		t.Fatalf("unexpected model ordering: %+v", models)
+	}
+	if fb := FallbackModels("gemini"); len(fb) == 0 || fb[0].ID != "gemini-helium" {
+		t.Fatalf("expected gemini-helium as first fallback model, got %+v", fb)
 	}
 }
 

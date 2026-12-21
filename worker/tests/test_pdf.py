@@ -337,3 +337,9 @@ def test_pdf_embedded_images_and_page_images_export(worker_client: TestClient) -
     assert img_zip.status_code == 200
     with zipfile.ZipFile(io.BytesIO(img_zip.content)) as zf:
         assert fig_name in zf.namelist()
+
+
+def test_default_gemini_model_is_helium() -> None:
+    assert pdf_svc._DEFAULT_MODELS["gemini"] == "gemini-helium"
+    p = pdf_svc.build_provider(pdf_svc.ProviderSpec(provider="gemini", api_key="test-key"))
+    assert p.model_id == "gemini:gemini-helium"
