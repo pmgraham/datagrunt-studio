@@ -632,7 +632,6 @@ def parse_dependency_update(title: str, body: str, changed_files: Sequence[str])
             if to_match is not None:
                 package = to_match.group(1).strip("`\"' ")
                 to_version = to_match.group(2).strip("`\"' ").rstrip(".")
-
     if not package:
         body_title_match = _TITLE_BUMP_RE.search(body_str)
         if body_title_match is not None:
@@ -1511,6 +1510,20 @@ def _gh_json(args: Sequence[str], *, gh_env: Mapping[str, str] | None = None) ->
     return json.loads(out or "null")
 
 
+def _fetch_pr_state(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> str:
+    """Return the uppercased GitHub PR state ('OPEN', 'MERGED', 'CLOSED'), or '' on failure."""
+    try:
+        meta = _gh_json(
+            ["pr", "view", str(pr_number), "--repo", repo, "--json", "state"],
+            gh_env=gh_env,
+        )
+    except Exception:
+        return ""
+    if isinstance(meta, Mapping):
+        return str(meta.get("state", "")).strip().upper()
+    return ""
+
+
 def _extract_pr_changed_files(pr_meta: Mapping[str, object]) -> list[str]:
     raw_files = pr_meta.get("files", ())
     files: list[str] = []
@@ -2194,6 +2207,9 @@ def _approve_and_merge_pr(
             )
             upd_msg = f"{err_upd}\n{out_upd}".lower()
             if rc_upd != 0:
+                if "already merged" in upd_msg or "pull request is closed" in upd_msg:
+                    if _fetch_pr_state(repo, pr_number, gh_env=gh_env) == "MERGED":
+                        return approved, True, approval_note, None
                 if "already" in upd_msg or "up to date" in upd_msg:
                     pass
                 elif "conflict" in upd_msg or "cannot be cleanly" in upd_msg:
@@ -2237,6 +2253,8 @@ def _approve_and_merge_pr(
                     time.sleep(min(12.0, 2.0 * attempt) + random.uniform(0.5, 2.5))
                     continue
                 else:
+                    if _fetch_pr_state(repo, pr_number, gh_env=gh_env) == "MERGED":
+                        return approved, True, approval_note, None
                     return approved, False, approval_note, f"Failed to update BEHIND branch: {err_upd or out_upd}"
             else:
                 did_update_branch = True
@@ -2312,6 +2330,8 @@ def _approve_and_merge_pr(
                         env=gh_env,
                     )
             else:
+                if _fetch_pr_state(repo, pr_number, gh_env=gh_env) == "MERGED":
+                    return approved, True, approval_note, None
                 return approved, False, approval_note, f"PR approval failed: {err_rev or out_rev}"
 
         rc_merge, out_merge, err_merge = run_command(
@@ -2324,14 +2344,7 @@ def _approve_and_merge_pr(
 
         combined_merge = f"{err_merge}\n{out_merge}".lower()
         if "already merged" in combined_merge or "pull request is closed" in combined_merge:
-            try:
-                post_meta = _gh_json(
-                    ["pr", "view", str(pr_number), "--repo", repo, "--json", "state"],
-                    gh_env=gh_env,
-                )
-            except Exception:
-                post_meta = None
-            if isinstance(post_meta, Mapping) and str(post_meta.get("state", "")).upper() == "MERGED":
+            if _fetch_pr_state(repo, pr_number, gh_env=gh_env) == "MERGED":
                 return approved, True, approval_note, None
 
         retryable_markers = (
@@ -2366,6 +2379,9 @@ def _approve_and_merge_pr(
             else:
                 time.sleep(min(12.0, 2.0 * attempt) + random.uniform(0.5, 2.5))
             continue
+
+        if _fetch_pr_state(repo, pr_number, gh_env=gh_env) == "MERGED":
+            return approved, True, approval_note, None
 
         return approved, False, approval_note, f"PR squash merge failed: {err_merge or out_merge}"
 
@@ -2508,6 +2524,35 @@ def _verify_and_merge_pr_core(
     body = str(pr_meta_raw.get("body", ""))
     changed_files = _extract_pr_changed_files(pr_meta_raw)
     update = parse_dependency_update(title, body, changed_files)
+
+    initial_state = str(pr_meta_raw.get("state", "")).strip().upper()
+    if initial_state == "MERGED":
+        merged_details: dict[str, object] = {"update": asdict(update)}
+        if close_linked_issues and not dry_run:
+            closed_issues = _close_linked_dependabot_issues(repo, pr_number, pr_meta_raw, gh_env=gh_env)
+            if closed_issues:
+                merged_details["closed_issues"] = closed_issues
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="merged",
+            approved=False,
+            merged=True,
+            closed=True,
+            summary=f"PR #{pr_number} is already merged",
+            details=merged_details,
+        )
+    if initial_state == "CLOSED":
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="closed",
+            approved=False,
+            merged=False,
+            closed=True,
+            summary=f"PR #{pr_number} is already closed",
+            details={"update": asdict(update)},
+        )
 
     contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
     if not contained:
@@ -2988,6 +3033,14 @@ def _apply_deterministic_issue_update(
             return False, "go binary not found"
         spec = f"{pkg}@{target}" if target else f"{pkg}@latest"
         rc_get, _, err_get = run_command([go_bin, "get", spec], cwd=wt_path, timeout=120.0)
+        if (
+            rc_get != 0
+            and target
+            and not target.lower().startswith("v")
+            and re.match(r"^\d+\.\d+\.\d+(?:[-+].*)?$", target)
+        ):
+            spec = f"{pkg}@v{target}"
+            rc_get, _, err_get = run_command([go_bin, "get", spec], cwd=wt_path, timeout=120.0)
         if rc_get != 0:
             return False, f"go get {spec} failed: {err_get}"
         rc_tidy, _, err_tidy = run_command([go_bin, "mod", "tidy"], cwd=wt_path, timeout=120.0)
@@ -3035,6 +3088,7 @@ def _apply_deterministic_issue_update(
             return False, "Cannot update GitHub Action without target version/SHA"
         if _FULL_SHA_RE.fullmatch(target):
             target_sha = target
+            resolved_tag = target
         else:
             # Resolve tag to commit SHA via GitHub API when possible
             parts = pkg.split("/")
@@ -3044,12 +3098,33 @@ def _apply_deterministic_issue_update(
             try:
                 validate_repo(action_repo)
                 checked_target = validate_git_ref(target)
-                ref_data = _gh_json(
-                    ["api", f"repos/{action_repo}/git/ref/tags/{checked_target}"],
-                    gh_env=gh_env,
-                )
             except Exception as exc:
                 return False, f"Failed to resolve 40-char SHA for {pkg}@{target}: {exc}"
+
+            tag_candidates = [checked_target]
+            if not checked_target.lower().startswith("v"):
+                tag_candidates.append(f"v{checked_target}")
+            elif len(checked_target) > 1:
+                tag_candidates.append(checked_target[1:])
+
+            ref_data: object = None
+            resolved_tag = checked_target
+            last_exc: Exception | None = None
+            for tag_candidate in tag_candidates:
+                try:
+                    checked_candidate = validate_git_ref(tag_candidate)
+                    ref_data = _gh_json(
+                        ["api", f"repos/{action_repo}/git/ref/tags/{checked_candidate}"],
+                        gh_env=gh_env,
+                    )
+                    resolved_tag = checked_candidate
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                return False, f"Failed to resolve 40-char SHA for {pkg}@{target}: {last_exc}"
+
             obj = ref_data.get("object") if isinstance(ref_data, Mapping) else None
             obj_type = obj.get("type") if isinstance(obj, Mapping) else None
             sha = obj.get("sha") if isinstance(obj, Mapping) else None
@@ -3072,7 +3147,7 @@ def _apply_deterministic_issue_update(
                 if not isinstance(commit_sha, str) or _FULL_SHA_RE.fullmatch(commit_sha) is None:
                     try:
                         commit_data = _gh_json(
-                            ["api", f"repos/{action_repo}/commits/{checked_target}"],
+                            ["api", f"repos/{action_repo}/commits/{resolved_tag}"],
                             gh_env=gh_env,
                         )
                         if isinstance(commit_data, Mapping) and isinstance(commit_data.get("sha"), str):
@@ -3088,7 +3163,7 @@ def _apply_deterministic_issue_update(
         if not wf_dir.is_dir():
             return False, "Missing .github/workflows directory"
         changed_any = False
-        action_re = re.compile(rf"^(\s*(?:-\s*)?uses:\s*{re.escape(pkg)}@)\S+(.*)$")
+        action_re = re.compile(rf"^(\s*(?:-\s*)?uses:\s*{re.escape(pkg)}(?:/[^\s@]+)?@)\S+(.*)$")
         for wf_file in sorted(wf_dir.iterdir()):
             if not wf_file.is_file() or wf_file.suffix not in {".yml", ".yaml"}:
                 continue
@@ -3098,7 +3173,7 @@ def _apply_deterministic_issue_update(
             for line in lines:
                 m = action_re.match(line)
                 if m is not None:
-                    new_lines.append(f"{m.group(1)}{target_sha} # {target}")
+                    new_lines.append(f"{m.group(1)}{target_sha} # {resolved_tag}")
                     modified = True
                 else:
                     new_lines.append(line)
@@ -3107,7 +3182,7 @@ def _apply_deterministic_issue_update(
                 changed_any = True
         if not changed_any:
             return False, f"No workflow files referenced GitHub Action {pkg}"
-        return True, f"Pinned {pkg} to {target_sha} ({target})"
+        return True, f"Pinned {pkg} to {target_sha} ({resolved_tag})"
 
     return False, f"Unsupported or unknown ecosystem '{update.ecosystem}' for deterministic update"
 
@@ -3781,13 +3856,73 @@ def _evaluate_and_resolve_single_issue(
         env=gh_env,
         timeout=60.0,
     )
+    created_pr_num: int | None = None
     if rc_pr != 0:
-        raise RuntimeError(f"gh pr create failed: {err_pr or out_pr}")
-
-    pr_match = re.search(r"/pull/(\d+)", out_pr)
-    if pr_match is None:
-        raise RuntimeError(f"Could not parse PR number from gh pr create output: {out_pr}")
-    created_pr_num = int(pr_match.group(1))
+        if "already exists" in (err_pr or out_pr).lower():
+            try:
+                existing_raw = _gh_json(
+                    [
+                        "pr",
+                        "list",
+                        "--repo",
+                        repo,
+                        "--head",
+                        branch_name,
+                        "--state",
+                        "all",
+                        "--limit",
+                        "1",
+                        "--json",
+                        "number,state,url",
+                    ],
+                    gh_env=gh_env,
+                )
+            except Exception:
+                existing_raw = None
+            if isinstance(existing_raw, list) and existing_raw and isinstance(existing_raw[0], Mapping):
+                existing_pr = existing_raw[0]
+                raw_num = existing_pr.get("number")
+                existing_state = str(existing_pr.get("state", "")).strip().upper()
+                existing_url = str(existing_pr.get("url") or f"#{raw_num}")
+                if raw_num is not None:
+                    recovered_num = validate_positive_int(raw_num)
+                    if existing_state == "MERGED":
+                        run_command(
+                            [
+                                "gh",
+                                "issue",
+                                "close",
+                                str(issue_number),
+                                "--repo",
+                                repo,
+                                "--comment",
+                                f"Resolved and merged via PR #{recovered_num} ({existing_url}).",
+                            ],
+                            env=gh_env,
+                        )
+                        if _has_label(issue_meta, _NEEDS_HUMAN_REVIEW_LABEL):
+                            _remove_label_best_effort(
+                                repo, "issue", issue_number, _NEEDS_HUMAN_REVIEW_LABEL, gh_env=gh_env
+                            )
+                        return ResolutionResult(
+                            kind="issue",
+                            number=issue_number,
+                            action="merged",
+                            approved=False,
+                            merged=True,
+                            closed=True,
+                            summary=f"Resolved via already-merged PR #{recovered_num} closing issue #{issue_number}",
+                            details={"created_pr": recovered_num, "pr_state": existing_state, "update": asdict(update)},
+                        )
+                    if existing_state == "OPEN":
+                        created_pr_num = recovered_num
+        if created_pr_num is None:
+            raise RuntimeError(f"gh pr create failed: {err_pr or out_pr}")
+    else:
+        pr_match = re.search(r"/pull/(\d+)", out_pr)
+        if pr_match is None:
+            raise RuntimeError(f"Could not parse PR number from gh pr create output: {out_pr}")
+        created_pr_num = int(pr_match.group(1))
 
     hit_issue_conflict = False
     with merge_lock:
