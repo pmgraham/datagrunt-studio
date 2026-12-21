@@ -4847,3 +4847,745 @@ def test_evaluate_issue_recovers_when_gh_pr_create_already_exists(
     assert res_merged.details["created_pr"] == 976
     assert any(c[:4] == ["gh", "issue", "close", "970"] for c in calls_merged)
     assert not any(c[:3] == ["gh", "pr", "merge"] for c in calls_merged)
+
+
+# ---------------------------------------------------------------------------
+# 8. Thread-safe env, commit identity, parsing, non-CI masking, issue conflicts
+# ---------------------------------------------------------------------------
+
+
+def test_thread_safe_os_environ_access_concurrent_scrub_and_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    assert isinstance(dr._ENV_LOCK, type(threading.Lock()))
+
+    monkeypatch.setenv("ANTIGRAVITY_MODELS", "gemini-4-hydrogen,gemini-4-neon")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/venv")
+    for round_idx in range(10):
+        for i in range(15):
+            monkeypatch.setenv(f"GIT_CONFIG_{round_idx}_{i}", f"val-{i}")
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
+        monkeypatch.setenv("GH_TOKEN", "gho_secret")
+
+        def worker(idx: int) -> tuple[dict[str, str], tuple[str, ...], bool]:
+            if idx % 2 == 0:
+                dr.scrub_sensitive_env()
+            env = dr._clean_uv_env()
+            models = dr.resolve_model_chain()
+            has_creds = dr._has_ai_credentials()
+            return env, models, has_creds
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            outcomes = list(executor.map(worker, range(16)))
+
+        assert len(outcomes) == 16
+        for env, models, has_creds in outcomes:
+            assert "VIRTUAL_ENV" not in env
+            assert models == ("gemini-4-hydrogen", "gemini-4-neon")
+            assert has_creds is True
+        assert os.environ.get("GITHUB_TOKEN") is None
+        assert not any(k.startswith("GIT_CONFIG_") for k in os.environ)
+
+
+def test_issue_git_commit_uses_self_contained_github_actions_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin_dir = tmp_path / "origin.git"
+    origin_dir.mkdir()
+    assert dr.run_command(["git", "init", "--bare", "-b", "main"], cwd=origin_dir)[0] == 0
+
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    _init_real_git_repo(seed_dir)
+    assert dr.run_command(["git", "remote", "add", "origin", str(origin_dir)], cwd=seed_dir)[0] == 0
+    assert dr.run_command(["git", "push", "-u", "origin", "main"], cwd=seed_dir)[0] == 0
+
+    # Clone into local_repo and explicitly avoid setting local/global user.name or user.email
+    local_repo = tmp_path / "local"
+    assert dr.run_command(["git", "clone", str(origin_dir), str(local_repo)], cwd=tmp_path)[0] == 0
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+
+    issue_meta = {
+        "number": 950,
+        "title": "Bump fastapi from 0.115.0 to 0.116.0 in /worker",
+        "body": "Update fastapi",
+        "author": {"login": "dependabot[bot]"},
+        "authorAssociation": "NONE",
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    real_run_command = dr.run_command
+    recorded_git_cmds: list[list[str]] = []
+
+    def fake_apply(wt_path: Path, update, *, repo: str, gh_env):
+        (wt_path / "worker" / "pyproject.toml").write_text(
+            '[project]\nname = "w"\ndependencies = ["fastapi>=0.116.0", "zope.interface>=6.0"]\n',
+            encoding="utf-8",
+        )
+        return True, "Updated uv dependency fastapi -> 0.116.0"
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            recorded_git_cmds.append(argv)
+            return real_run_command(argv, cwd=cwd, timeout=timeout, env=env)
+        sub = argv[1:3]
+        if argv[:2] == ["gh", "api"] and "/issues/950" in argv[-1]:
+            return 0, json.dumps(issue_meta), ""
+        if sub == ["pr", "create"]:
+            return 0, "https://github.com/pmgraham/datagrunt-studio/pull/951", ""
+        if sub == ["pr", "view"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "headRefName": "fix/dependabot-issue-950",
+                        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "Python worker (pytest + ruff)", "bucket": "pass", "workflow": "CI"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub == ["issue", "close"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", fake_apply)
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+
+    res = dr._evaluate_and_resolve_single_issue(
+        "pmgraham/datagrunt-studio",
+        950,
+        local_repo,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res.action == "merged"
+    assert res.merged is True
+    assert res.closed is True
+
+    commit_cmds = [c for c in recorded_git_cmds if "commit" in c]
+    assert len(commit_cmds) == 1
+    assert commit_cmds[0][:6] == [
+        "git",
+        "-c",
+        "user.name=github-actions[bot]",
+        "-c",
+        "user.email=github-actions[bot]@users.noreply.github.com",
+        "commit",
+    ]
+    assert commit_cmds[0][6] == "-m"
+
+    rc_log, log_out, _ = real_run_command(
+        ["git", "--git-dir", str(origin_dir), "log", "-1", "--format=%an <%ae>", "fix/dependabot-issue-950"]
+    )
+    assert rc_log == 0
+    assert log_out == "github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
+
+
+def test_parse_dependency_update_plural_verbs_periods_body_fallback_and_grouped_major() -> None:
+    # 1) Plural verbs + trailing sentence periods in title
+    plural_bumps = dr.parse_dependency_update(
+        "Bumps fastapi from 0.115.0 to 0.116.0. in /worker",
+        "",
+        ["worker/pyproject.toml"],
+    )
+    assert plural_bumps.package == "fastapi"
+    assert plural_bumps.from_version == "0.115.0"
+    assert plural_bumps.to_version == "0.116.0"
+    assert plural_bumps.bump_type == "minor"
+
+    plural_updates = dr.parse_dependency_update(
+        "Updates actions/checkout to v5.",
+        "",
+        [".github/workflows/ci.yml"],
+    )
+    assert plural_updates.package == "actions/checkout"
+    assert plural_updates.to_version == "v5"
+
+    plural_upgrades = dr.parse_dependency_update(
+        "Upgrades github.com/pkg/errors from v0.9.0 to v0.9.1.",
+        "",
+        ["go.mod"],
+    )
+    assert plural_upgrades.package == "github.com/pkg/errors"
+    assert plural_upgrades.from_version == "v0.9.0"
+    assert plural_upgrades.to_version == "v0.9.1"
+    assert plural_upgrades.bump_type == "patch"
+
+    # 2) Trailing period in _BODY_BUMPS_RE without backticks
+    body_period = dr.parse_dependency_update(
+        "Update duckdb requirement in /worker",
+        "Bumps [duckdb](https://github.com/duckdb/duckdb) from 1.0.0 to 2.0.0.",
+        ["worker/pyproject.toml"],
+    )
+    assert body_period.package == "duckdb"
+    assert body_period.from_version == "1.0.0"
+    assert body_period.to_version == "2.0.0"
+    assert body_period.bump_type == "major"
+
+    # 3) Body fallback to _TITLE_BUMP_RE and _TITLE_BUMP_IN_RE when title and _BODY_BUMPS_RE yield no package
+    body_fallback_from_to = dr.parse_dependency_update(
+        "Security advisory for worker dependency",
+        "Please note: bumps fastapi from 0.115.0 to 0.116.0.",
+        ["worker/pyproject.toml"],
+    )
+    assert body_fallback_from_to.package == "fastapi"
+    assert body_fallback_from_to.from_version == "0.115.0"
+    assert body_fallback_from_to.to_version == "0.116.0"
+    assert body_fallback_from_to.bump_type == "minor"
+
+    body_fallback_to_only = dr.parse_dependency_update(
+        "Dependabot alert #42",
+        "Upgrades actions/setup-go to v5.",
+        [".github/workflows/ci.yml"],
+    )
+    assert body_fallback_to_only.package == "actions/setup-go"
+    assert body_fallback_to_only.to_version == "v5"
+
+    # 4) Grouped Dependabot PR with multiple _BODY_BUMPS_RE matches promotes bump_type to major if any is major
+    grouped_major = dr.parse_dependency_update(
+        "build(deps): bump the uv group across 1 directory with 2 updates",
+        (
+            "Updates the requirements on fastapi and duckdb.\n\n"
+            "Bumps [fastapi](https://github.com/tiangolo/fastapi) from `0.115.0` to `0.115.6`.\n"
+            "Bumps [duckdb](https://github.com/duckdb/duckdb) from `1.0.0` to `2.0.0`.\n"
+        ),
+        ["worker/pyproject.toml", "worker/uv.lock"],
+    )
+    assert grouped_major.package == "fastapi"
+    assert grouped_major.bump_type == "major"
+
+    grouped_minor = dr.parse_dependency_update(
+        "build(deps): bump the uv group across 1 directory with 2 updates",
+        (
+            "Bumps [fastapi](https://github.com/tiangolo/fastapi) from `0.115.0` to `0.116.0`.\n"
+            "Bumps [uvicorn](https://github.com/encode/uvicorn) from `0.30.0` to `0.30.1`.\n"
+        ),
+        ["worker/pyproject.toml"],
+    )
+    assert grouped_minor.package == "fastapi"
+    assert grouped_minor.bump_type == "minor"
+
+
+def test_non_ci_check_failure_does_not_dispatch_ci_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1) Failing CodeQL check with passing CI checks -> 'Failing non-CI checks:' and NO ci.yml dispatch
+    calls_codeql_fail: list[list[str]] = []
+
+    def fake_codeql_fail(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        calls_codeql_fail.append(argv)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {"name": "Analyze (go)", "state": "FAILURE", "bucket": "fail", "workflow": "CodeQL"},
+                        {
+                            "name": "Python worker (pytest + ruff)",
+                            "state": "COMPLETED",
+                            "bucket": "pass",
+                            "workflow": "CI",
+                        },
+                    ]
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected command (ci.yml must not be dispatched): {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_codeql_fail)
+    status, detail = dr._check_pr_ci_status("pmgraham/datagrunt-studio", 960, gh_env={})
+    assert status == "fail"
+    assert detail == "Failing non-CI checks: Analyze (go)"
+
+    ok_wait, wait_detail = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        960,
+        gh_env={},
+        expect_checks=False,
+        head_branch="dependabot/go_modules/foo-1.0.1",
+        allow_fail_dispatch=True,
+    )
+    assert ok_wait is False
+    assert wait_detail == "Failing non-CI checks: Analyze (go)"
+    assert not any(c[:3] == ["gh", "workflow", "run"] for c in calls_codeql_fail)
+
+    # 2) Failing CI check alongside CodeQL -> 'Failing CI checks:' and dispatches ci.yml
+    calls_ci_fail: list[list[str]] = []
+    monkeypatch.setattr(dr.time, "sleep", lambda _s: None)
+
+    def fake_ci_fail(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        calls_ci_fail.append(argv)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {"name": "Analyze (go)", "state": "FAILURE", "bucket": "fail", "workflow": "CodeQL"},
+                        {
+                            "name": "Python worker (pytest + ruff)",
+                            "state": "FAILURE",
+                            "bucket": "fail",
+                            "workflow": "CI",
+                        },
+                    ]
+                ),
+                "",
+            )
+        if argv[:3] == ["gh", "run", "list"]:
+            if "--json" in argv and argv[argv.index("--json") + 1] == "databaseId":
+                return 0, "[]", ""
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 961,
+                            "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "createdAt": "2026-12-20T00:00:00Z",
+                        }
+                    ]
+                ),
+                "",
+            )
+        if argv[:3] == ["gh", "workflow", "run"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_ci_fail)
+    status_ci, detail_ci = dr._check_pr_ci_status("pmgraham/datagrunt-studio", 961, gh_env={})
+    assert status_ci == "fail"
+    assert detail_ci == "Failing CI checks: Analyze (go), Python worker (pytest + ruff)"
+
+    ok_ci_wait, detail_ci_wait = dr._wait_for_pr_checks_with_dispatch(
+        "pmgraham/datagrunt-studio",
+        961,
+        gh_env={},
+        expect_checks=False,
+        head_branch="dependabot/go_modules/foo-1.0.1",
+        head_oid="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        allow_fail_dispatch=True,
+    )
+    assert ok_ci_wait is True
+    assert "961" in detail_ci_wait
+    assert any(c[:3] == ["gh", "workflow", "run"] for c in calls_ci_fail)
+
+
+def test_approve_and_merge_pr_returns_issue_pr_conflict_for_fix_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = "pmgraham/datagrunt-studio"
+
+    # 1) DIRTY fix/dependabot-issue-* PR returns ISSUE_PR_CONFLICT without posting @dependabot rebase
+    def fail_if_called(*_a, **_kw):
+        raise AssertionError("Should not invoke gh commands for DIRTY issue PR")
+
+    monkeypatch.setattr(dr, "run_command", fail_if_called)
+    res_dirty = dr._approve_and_merge_pr(
+        repo,
+        970,
+        {
+            "state": "OPEN",
+            "mergeStateStatus": "DIRTY",
+            "headRefName": "fix/dependabot-issue-970",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        "audit",
+        gh_env={},
+    )
+    assert res_dirty == (False, False, None, "ISSUE_PR_CONFLICT")
+
+    # 2) BEHIND fix/dependabot-issue-* PR whose update-branch fails with conflict returns ISSUE_PR_CONFLICT
+    def fake_behind_conflict(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "update-branch"]:
+            return 1, "", "pull request branch cannot be cleanly updated due to merge conflict"
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_behind_conflict)
+    res_behind = dr._approve_and_merge_pr(
+        repo,
+        971,
+        {
+            "state": "OPEN",
+            "mergeStateStatus": "BEHIND",
+            "headRefName": "fix/dependabot-issue-971",
+            "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        },
+        "audit",
+        gh_env={},
+    )
+    assert res_behind == (False, False, None, "ISSUE_PR_CONFLICT")
+
+
+def test_new_issue_pr_conflict_rebuilds_force_with_lease_and_respects_rebuild_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    issue_meta = {
+        "number": 980,
+        "title": "Bump fastapi from 0.115.0 to 0.116.0 in /worker",
+        "body": "Update fastapi",
+        "author": {"login": "dependabot[bot]"},
+        "authorAssociation": "NONE",
+        "labels": [{"name": "needs-human-review"}],
+        "state": "OPEN",
+    }
+
+    # 1) Newly created PR hits ISSUE_PR_CONFLICT once -> releases merge_lock -> rebuilds -> force-with-lease -> merges
+    git_calls: list[list[str]] = []
+    gh_calls: list[list[str]] = []
+    merge_lock = threading.Lock()
+    snapshot_lock_states: list[bool] = []
+    pr_view_calls = 0
+
+    def fake_apply(wt_path: Path, update, *, repo: str, gh_env):
+        return True, "Updated uv dependency fastapi -> 0.116.0"
+
+    def fake_snapshot(_wt: Path, label: str, *, run_smoke: bool = True):
+        snapshot_lock_states.append(merge_lock.locked())
+        return _make_snapshot(label=label)
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal pr_view_calls
+        argv = list(cmd)
+        if argv[0] == "git":
+            git_calls.append(argv)
+            if argv[1:] == ["diff", "--name-only"]:
+                return 0, "worker/pyproject.toml", ""
+            if argv[1:] in (["diff", "--cached", "--name-only"], ["ls-files", "--others", "--exclude-standard"]):
+                return 0, "", ""
+            if argv[:4] == ["git", "push", "origin", "--delete"]:
+                return 1, "", "remote ref does not exist"
+            return 0, "", ""
+        gh_calls.append(argv)
+        sub = argv[1:3]
+        if argv[:2] == ["gh", "api"] and "/issues/980" in argv[-1]:
+            return 0, json.dumps(issue_meta), ""
+        if sub == ["pr", "create"]:
+            return 0, "https://github.com/pmgraham/datagrunt-studio/pull/981", ""
+        if sub == ["pr", "view"]:
+            pr_view_calls += 1
+            merge_state = "DIRTY" if pr_view_calls == 1 else "CLEAN"
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": merge_state,
+                        "headRefName": "fix/dependabot-issue-980",
+                        "headRefOid": f"{pr_view_calls:040x}",
+                        "labels": [],
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return 0, json.dumps([{"name": "Python worker (pytest + ruff)", "bucket": "pass", "workflow": "CI"}]), ""
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub in (["issue", "close"], ["issue", "edit"], ["issue", "comment"], ["label", "create"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", fake_apply)
+    monkeypatch.setattr(dr, "capture_snapshot", fake_snapshot)
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+
+    res_ok = dr._evaluate_and_resolve_single_issue(
+        repo,
+        980,
+        tmp_path,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=merge_lock,
+        gh_env={},
+    )
+    assert res_ok.action == "merged"
+    assert res_ok.merged is True
+    assert res_ok.closed is True
+    assert res_ok.details["created_pr"] == 981
+    assert res_ok.details["conflict_rebuilds"] == 1
+    assert all(locked is False for locked in snapshot_lock_states)
+    assert ["git", "push", "origin", "--delete", "fix/dependabot-issue-980"] in git_calls
+    assert ["git", "push", "-u", "origin", "fix/dependabot-issue-980"] in git_calls
+    assert [
+        "git",
+        "-c",
+        "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+        "push",
+        "--force-with-lease",
+        "-u",
+        "origin",
+        "fix/dependabot-issue-980",
+    ] in git_calls
+    assert any(c[:4] == ["gh", "issue", "close", "980"] for c in gh_calls)
+    assert ["gh", "issue", "edit", "980", "--repo", repo, "--remove-label", "needs-human-review"] in gh_calls
+
+    # 2) Persistent conflicts stop after at most 2 rebuilds and block the issue
+    git_calls.clear()
+    gh_calls.clear()
+    pr_view_calls = 0
+
+    def fake_always_dirty(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            git_calls.append(argv)
+            if argv[1:] == ["diff", "--name-only"]:
+                return 0, "worker/pyproject.toml", ""
+            if argv[1:] in (["diff", "--cached", "--name-only"], ["ls-files", "--others", "--exclude-standard"]):
+                return 0, "", ""
+            return 0, "", ""
+        gh_calls.append(argv)
+        sub = argv[1:3]
+        if argv[:2] == ["gh", "api"] and "/issues/980" in argv[-1]:
+            return 0, json.dumps(issue_meta), ""
+        if sub == ["pr", "create"]:
+            return 0, "https://github.com/pmgraham/datagrunt-studio/pull/982", ""
+        if sub == ["pr", "view"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "DIRTY",
+                        "headRefName": "fix/dependabot-issue-980",
+                        "headRefOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                        "labels": [],
+                    }
+                ),
+                "",
+            )
+        if sub in (["issue", "comment"], ["issue", "edit"], ["label", "create"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_always_dirty)
+    res_blocked = dr._evaluate_and_resolve_single_issue(
+        repo,
+        980,
+        tmp_path,
+        [],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res_blocked.action == "blocked"
+    assert res_blocked.merged is False
+    assert res_blocked.closed is False
+    assert res_blocked.details["conflict_rebuilds"] == 2
+    force_pushes = [
+        c
+        for c in git_calls
+        if c
+        == [
+            "git",
+            "-c",
+            "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+            "push",
+            "--force-with-lease",
+            "-u",
+            "origin",
+            "fix/dependabot-issue-980",
+        ]
+    ]
+    assert len(force_pushes) == 2
+    assert any(c[:4] == ["gh", "issue", "comment", "980"] for c in gh_calls)
+    assert any(c[:4] == ["gh", "issue", "edit", "980"] and "--add-label" in c for c in gh_calls)
+
+
+def test_real_git_repo_existing_issue_pr_conflict_rebuilds_and_merges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin_dir = tmp_path / "origin.git"
+    origin_dir.mkdir()
+    assert dr.run_command(["git", "init", "--bare", "-b", "main"], cwd=origin_dir)[0] == 0
+
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    _init_real_git_repo(seed_dir)
+    assert dr.run_command(["git", "remote", "add", "origin", str(origin_dir)], cwd=seed_dir)[0] == 0
+    assert dr.run_command(["git", "push", "-u", "origin", "main"], cwd=seed_dir)[0] == 0
+
+    # Create existing fix/dependabot-issue-990 branch editing go.mod
+    assert dr.run_command(["git", "checkout", "-b", "fix/dependabot-issue-990"], cwd=seed_dir)[0] == 0
+    (seed_dir / "go.mod").write_text("module example.com/app\n\ngo 1.22.0\n// old issue branch\n", encoding="utf-8")
+    assert dr.run_command(["git", "add", "go.mod"], cwd=seed_dir)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "old issue fix"], cwd=seed_dir)[0] == 0
+    _, old_head_sha, _ = dr.run_command(["git", "rev-parse", "HEAD"], cwd=seed_dir)
+    assert dr.run_command(["git", "push", "-u", "origin", "fix/dependabot-issue-990"], cwd=seed_dir)[0] == 0
+    assert dr.run_command(["git", "push", "origin", "HEAD:refs/pull/991/head"], cwd=seed_dir)[0] == 0
+
+    # Advance origin/main with a conflicting edit to go.mod
+    assert dr.run_command(["git", "checkout", "main"], cwd=seed_dir)[0] == 0
+    (seed_dir / "go.mod").write_text("module example.com/app\n\ngo 1.23.0\n// merged other PR\n", encoding="utf-8")
+    assert dr.run_command(["git", "add", "go.mod"], cwd=seed_dir)[0] == 0
+    assert dr.run_command(["git", "commit", "-m", "conflicting main update"], cwd=seed_dir)[0] == 0
+    _, new_main_sha, _ = dr.run_command(["git", "rev-parse", "HEAD"], cwd=seed_dir)
+    assert dr.run_command(["git", "push", "origin", "main"], cwd=seed_dir)[0] == 0
+
+    # Clone local_repo before fetch (single-branch-style local clone)
+    local_repo = tmp_path / "local"
+    assert (
+        dr.run_command(
+            ["git", "clone", "--single-branch", "-b", "main", str(origin_dir), str(local_repo)], cwd=tmp_path
+        )[0]
+        == 0
+    )
+
+    issue_meta = {
+        "number": 990,
+        "title": "Bump github.com/pkg/errors from v0.9.0 to v0.9.1",
+        "body": "Security update",
+        "author": {"login": "dependabot[bot]"},
+        "authorAssociation": "NONE",
+        "labels": [],
+        "state": "OPEN",
+    }
+    pr_meta = {
+        "number": 991,
+        "title": "fix(deps): resolve #990 (github.com/pkg/errors v0.9.1)",
+        "body": "Closes #990",
+        "author": {"login": "github-actions[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "fix/dependabot-issue-990",
+        "headRefOid": old_head_sha,
+        "mergeStateStatus": "DIRTY",
+        "mergeable": "CONFLICTING",
+        "files": [{"path": "go.mod"}],
+        "labels": [],
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt-studio/pull/991",
+    }
+    candidate_prs = [
+        {
+            "number": 991,
+            "title": pr_meta["title"],
+            "body": pr_meta["body"],
+            "author": {"login": "github-actions[bot]"},
+            "state": "OPEN",
+            "url": pr_meta["url"],
+            "headRefName": "fix/dependabot-issue-990",
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+        }
+    ]
+
+    real_run_command = dr.run_command
+    gh_calls: list[list[str]] = []
+    git_calls: list[list[str]] = []
+    snapshot_commits: list[tuple[str, str]] = []
+
+    def fake_apply(wt_path: Path, update, *, repo: str, gh_env):
+        (wt_path / "go.mod").write_text(
+            "module example.com/app\n\ngo 1.23.0\n// merged other PR\nrequire github.com/pkg/errors v0.9.1\n",
+            encoding="utf-8",
+        )
+        return True, "Updated gomod dependency github.com/pkg/errors@v0.9.1"
+
+    def fake_snapshot(wt_path: Path, label: str, *, run_smoke: bool = True):
+        rc, sha, _ = real_run_command(["git", "rev-parse", "HEAD"], cwd=wt_path)
+        assert rc == 0
+        snapshot_commits.append((label, sha))
+        return _make_snapshot(label=label, commit_sha=sha)
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            git_calls.append(argv)
+            return real_run_command(argv, cwd=cwd, timeout=timeout, env=env)
+        gh_calls.append(argv)
+        sub = argv[1:3]
+        if argv[:2] == ["gh", "api"] and "/issues/990" in argv[-1]:
+            return 0, json.dumps(issue_meta), ""
+        if sub == ["pr", "view"]:
+            # After force-push, origin/fix/dependabot-issue-990 has advanced beyond old_head_sha -> CLEAN
+            _, cur_sha, _ = real_run_command(
+                ["git", "--git-dir", str(origin_dir), "rev-parse", "fix/dependabot-issue-990"]
+            )
+            cur_meta = dict(pr_meta)
+            if cur_sha != old_head_sha:
+                cur_meta["headRefOid"] = cur_sha
+                cur_meta["mergeStateStatus"] = "CLEAN"
+                cur_meta["mergeable"] = "MERGEABLE"
+            return 0, json.dumps(cur_meta), ""
+        if sub == ["pr", "checks"]:
+            return (
+                0,
+                json.dumps([{"name": "Go web app (vet + test -race + smoke)", "bucket": "pass", "workflow": "CI"}]),
+                "",
+            )
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub == ["issue", "close"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", fake_apply)
+    monkeypatch.setattr(dr, "capture_snapshot", fake_snapshot)
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+
+    res = dr._evaluate_and_resolve_single_issue(
+        "pmgraham/datagrunt-studio",
+        990,
+        local_repo,
+        candidate_prs,
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res.action == "merged"
+    assert res.merged is True
+    assert res.closed is True
+    assert res.details["linked_pr"] == 991
+    assert res.details["conflict_rebuilds"] == 1
+    assert set(snapshot_commits) == {("before", new_main_sha), ("after", new_main_sha)}
+    assert [
+        "git",
+        "-c",
+        "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+        "push",
+        "--force-with-lease",
+        "-u",
+        "origin",
+        "fix/dependabot-issue-990",
+    ] in git_calls
+    # Must NOT post @dependabot rebase or block comments on the PR during rebuild recovery
+    assert not any(c[:3] == ["gh", "pr", "comment"] for c in gh_calls)
+    assert not any(c[:3] == ["gh", "pr", "edit"] for c in gh_calls)
+    assert any(c[:4] == ["gh", "issue", "close", "990"] for c in gh_calls)
+
+    # Verify rebuilt remote branch is parented on new_main_sha
+    _, rebuilt_parent, _ = real_run_command(
+        ["git", "--git-dir", str(origin_dir), "rev-parse", "fix/dependabot-issue-990^"]
+    )
+    assert rebuilt_parent == new_main_sha
