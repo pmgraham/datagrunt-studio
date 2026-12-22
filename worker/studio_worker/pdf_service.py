@@ -54,7 +54,7 @@ _FIELD_TYPE_MAP: dict[str, Any] = {
 }
 
 _DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-4-hydrogen",
+    "gemini": "gemini-helium",
     "anthropic": "claude-sonnet-5-5",
     "openai": "gpt-6.2-sol",
     "ollama": "gemma4",

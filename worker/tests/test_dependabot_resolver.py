@@ -437,7 +437,7 @@ def test_detect_breaking_changes_major_bump_ai_and_fail_closed(tmp_path: Path, m
     ai_block = dr.detect_breaking_changes(major_update, breaking_body, "", tmp_path, use_ai=True)
     assert ai_block.has_breaking_changes is True
     assert ai_block.ai_reviewed is True
-    assert ai_block.ai_model == "gemini-4-hydrogen"
+    assert ai_block.ai_model == "gemini-helium"
 
     # When AI review confirms zero impact -> passes
     async def fake_chat_safe(model_name: str, **_kwargs) -> str:
@@ -454,11 +454,11 @@ def test_detect_breaking_changes_major_bump_ai_and_fail_closed(tmp_path: Path, m
     ai_pass = dr.detect_breaking_changes(major_update, breaking_body, "", tmp_path, use_ai=True)
     assert ai_pass.has_breaking_changes is False
     assert ai_pass.ai_reviewed is True
-    assert ai_pass.ai_model == "gemini-4-hydrogen"
+    assert ai_pass.ai_model == "gemini-helium"
 
 
-def test_ai_review_scrubs_env_and_falls_back_hydrogen_to_neon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert dr.resolve_model_chain("") == ("gemini-4-hydrogen", "gemini-4-neon")
+def test_ai_review_scrubs_env_and_falls_back_helium_to_neon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert dr.resolve_model_chain("") == ("gemini-helium", "gemini-4-neon")
     assert dr.is_retryable_model_error(RuntimeError("Error 429 RESOURCE_EXHAUSTED"))
     assert dr.is_retryable_model_error(RuntimeError("503 UNAVAILABLE"))
     assert not dr.is_retryable_model_error(RuntimeError("400 Bad Request"))
@@ -479,7 +479,7 @@ def test_ai_review_scrubs_env_and_falls_back_hydrogen_to_neon(tmp_path: Path, mo
         seen_env["SITE_TOKEN"] = os.environ.get("SITE_TOKEN")
         seen_env["GIT_CONFIG_COUNT"] = os.environ.get("GIT_CONFIG_COUNT")
         seen_env["GIT_CONFIG_VALUE_0"] = os.environ.get("GIT_CONFIG_VALUE_0")
-        if model_name == "gemini-4-hydrogen":
+        if model_name == "gemini-helium":
             raise RuntimeError("429 RESOURCE_EXHAUSTED")
         return '{"has_breaking_changes": false, "confidence": "high", "reasons": [], "signals": []}'
 
@@ -487,7 +487,7 @@ def test_ai_review_scrubs_env_and_falls_back_hydrogen_to_neon(tmp_path: Path, mo
     update = dr.DependencyUpdate("duckdb", "1.0.0", "2.0.0", "uv", "major")
     verdict, used_model = asyncio.run(dr._run_ai_breaking_change_review(update, "BREAKING CHANGE", "", tmp_path))
 
-    assert attempted == ["gemini-4-hydrogen", "gemini-4-neon"]
+    assert attempted == ["gemini-helium", "gemini-4-neon"]
     assert used_model == "gemini-4-neon"
     assert verdict is not None and verdict["has_breaking_changes"] is False
     assert seen_env == {
@@ -609,7 +609,7 @@ def test_build_readonly_agent_policies_and_chat_with_model(tmp_path: Path, monke
 
     raw_out = asyncio.run(
         dr._chat_with_model(
-            "gemini-4-hydrogen",
+            "gemini-helium",
             system_instructions="sys",
             prompt="check",
             app_data_dir=str(tmp_path / "brain"),
@@ -4859,7 +4859,7 @@ def test_thread_safe_os_environ_access_concurrent_scrub_and_clean(monkeypatch: p
 
     assert isinstance(dr._ENV_LOCK, type(threading.Lock()))
 
-    monkeypatch.setenv("ANTIGRAVITY_MODELS", "gemini-4-hydrogen,gemini-4-neon")
+    monkeypatch.setenv("ANTIGRAVITY_MODELS", "gemini-helium,gemini-4-neon")
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("VIRTUAL_ENV", "/tmp/venv")
     for round_idx in range(10):
@@ -4882,7 +4882,7 @@ def test_thread_safe_os_environ_access_concurrent_scrub_and_clean(monkeypatch: p
         assert len(outcomes) == 16
         for env, models, has_creds in outcomes:
             assert "VIRTUAL_ENV" not in env
-            assert models == ("gemini-4-hydrogen", "gemini-4-neon")
+            assert models == ("gemini-helium", "gemini-4-neon")
             assert has_creds is True
         assert os.environ.get("GITHUB_TOKEN") is None
         assert not any(k.startswith("GIT_CONFIG_") for k in os.environ)

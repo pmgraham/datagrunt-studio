@@ -723,6 +723,7 @@ func FallbackModels(provider string) []ModelOption {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "gemini":
 		return []ModelOption{
+			{ID: "gemini-helium", Label: "Gemini Helium (gemini-helium)"},
 			{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen (gemini-4-hydrogen)"},
 			{ID: "gemini-4-carbon", Label: "Gemini 4 Carbon (gemini-4-carbon)"},
 			{ID: "gemini-4-neon", Label: "Gemini 4 Neon (gemini-4-neon)"},
@@ -884,14 +885,15 @@ func parseProviderModels(provider string, body []byte) []ModelOption {
 			out = append(out, ModelOption{ID: id, Label: label})
 		}
 		rank := map[string]int{
-			"gemini-4-hydrogen": 0,
-			"gemini-4-carbon":   1,
-			"gemini-4-neon":     2,
-			"gemini-4-argon":    3,
-			"gemini-3.8-flash":  4,
-			"gemini-3.7-flash":  5,
-			"gemini-3.6-flash":  6,
-			"gemini-3.5-flash":  7,
+			"gemini-helium":     0,
+			"gemini-4-hydrogen": 1,
+			"gemini-4-carbon":   2,
+			"gemini-4-neon":     3,
+			"gemini-4-argon":    4,
+			"gemini-3.8-flash":  5,
+			"gemini-3.7-flash":  6,
+			"gemini-3.6-flash":  7,
+			"gemini-3.5-flash":  8,
 		}
 		sort.Slice(out, func(i, j int) bool {
 			ri, oki := rank[out[i].ID]
