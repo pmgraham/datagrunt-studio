@@ -5,9 +5,9 @@ on:
     workflows: ["CI"]
     types: [completed]
   issues:
-    types: [opened, reopened, labeled]
+    types: [opened, reopened, labeled, unlabeled]
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependabot-${{ github.event_name == 'issues' && format('issue-{0}', github.event.issue.number) || github.event_name == 'workflow_run' && format('pr-branch-{0}', github.event.workflow_run.head_branch) || format('{0}-{1}', github.event_name, github.run_id) }}
+  group: dependabot-wf-${{ github.event_name }}-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -45,6 +45,9 @@ jobs:
       actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    concurrency:
+      group: dependabot-pr-branch-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -105,6 +108,7 @@ jobs:
       github.event_name == 'issues' &&
       !contains(github.event.issue.labels.*.name, 'needs-human-review') &&
       (github.event.action != 'labeled' || github.event.label.name == 'dependabot' || github.event.label.name == 'Dependabot') &&
+      (github.event.action != 'unlabeled' || github.event.label.name == 'needs-human-review') &&
       (
         github.event.issue.user.login == 'dependabot[bot]' ||
         github.event.issue.user.login == 'app/dependabot' ||
@@ -124,6 +128,9 @@ jobs:
       actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    concurrency:
+      group: dependabot-issue-${{ github.event.issue.number }}
+      cancel-in-progress: false
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -179,8 +186,12 @@ jobs:
       issues: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency:
+      group: dependabot-discover-${{ github.event_name }}-${{ github.run_id }}
+      cancel-in-progress: false
     outputs:
       prs: ${{ steps.discover.outputs.prs }}
+      pr_items: ${{ steps.discover.outputs.pr_items }}
       issues: ${{ steps.discover.outputs.issues }}
       has_prs: ${{ steps.discover.outputs.has_prs }}
       has_issues: ${{ steps.discover.outputs.has_issues }}
@@ -202,20 +213,57 @@ jobs:
           python3 - <<'PY' "$DISCOVER_JSON"
           import json
           import os
+          import subprocess
           import sys
 
           data = json.loads(sys.argv[1])
           prs = data.get("prs", [])
           issues = data.get("issues", [])
+
+          pr_branches: dict[int, str] = {}
+          if prs:
+              try:
+                  res = subprocess.run(
+                      [
+                          "gh",
+                          "pr",
+                          "list",
+                          "--repo",
+                          os.environ["GITHUB_REPOSITORY"],
+                          "--state",
+                          "open",
+                          "--limit",
+                          "100",
+                          "--json",
+                          "number,headRefName",
+                      ],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  for item in json.loads(res.stdout or "[]"):
+                      num = item.get("number")
+                      head = item.get("headRefName")
+                      if isinstance(num, int) and isinstance(head, str) and head:
+                          pr_branches[num] = head
+              except Exception:
+                  pass
+
+          pr_items = [
+              {"number": n, "head_branch": pr_branches.get(n) or f"pr-{n}"}
+              for n in prs
+          ]
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"prs={json.dumps(prs)}\n")
+              fh.write(f"pr_items={json.dumps(pr_items)}\n")
               fh.write(f"issues={json.dumps(issues)}\n")
               fh.write(f"has_prs={'true' if prs else 'false'}\n")
               fh.write(f"has_issues={'true' if issues else 'false'}\n")
           PY
 
   sweep-prs:
-    name: Sweep Dependabot PR #${{ matrix.pr }}
+    name: Sweep Dependabot PR #${{ matrix.pr_item.number }}
     needs: discover
     if: needs.discover.outputs.has_prs == 'true'
     permissions:
@@ -229,7 +277,10 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        pr: ${{ fromJson(needs.discover.outputs.prs) }}
+        pr_item: ${{ fromJson(needs.discover.outputs.pr_items) }}
+    concurrency:
+      group: dependabot-pr-branch-${{ matrix.pr_item.head_branch }}
+      cancel-in-progress: false
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -259,7 +310,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PR_NUMBER: ${{ matrix.pr }}
+          PR_NUMBER: ${{ matrix.pr_item.number }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_USE_AI: ${{ github.event_name == 'schedule' && 'true' || inputs.use_ai }}
         run: |
@@ -296,6 +347,9 @@ jobs:
       max-parallel: 8
       matrix:
         issue: ${{ fromJson(needs.discover.outputs.issues) }}
+    concurrency:
+      group: dependabot-issue-${{ matrix.issue }}
+      cancel-in-progress: false
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
