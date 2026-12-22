@@ -49,7 +49,7 @@ func (s *Server) handleSessionReset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to reload workspace after reset", http.StatusInternalServerError)
 		return
 	}
-	s.setToastTrigger(w, "Session reset to sample datasets", "info", nil)
+	s.setToastTrigger(w, "Session reset to sample datasets", "info", map[string]any{"studio:hide-notebooks": true})
 	s.render(w, r, http.StatusOK, ui.WorkspaceMain(vm), ui.WorkspaceModeNav("tabular", true))
 }
 

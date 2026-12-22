@@ -262,6 +262,24 @@ func (f *fakeWorker) RationalizePDF(_ context.Context, _ string, req worker.Rati
 	}, nil
 }
 
+func (f *fakeWorker) SyncDatasetsParquet(_ context.Context) (worker.SyncParquetResponse, error) {
+	items := make([]worker.SyncedDataset, 0, len(f.datasets))
+	for _, ds := range f.datasets {
+		tbl := ds.ShortTable
+		if idx := strings.LastIndex(tbl, "."); idx >= 0 {
+			tbl = tbl[idx+1:]
+		}
+		items = append(items, worker.SyncedDataset{
+			ShortTable:   ds.ShortTable,
+			SchemaName:   ds.SchemaName,
+			TableName:    tbl,
+			RelativePath: "_studio_data/" + ds.SchemaName + "/" + tbl + ".parquet",
+			RowCount:     ds.RowCount,
+		})
+	}
+	return worker.SyncParquetResponse{Datasets: items, Count: len(items)}, nil
+}
+
 func newTestServer() (*web.Server, *http.Cookie) {
 	fw := &fakeWorker{
 		datasets: []worker.Dataset{{
@@ -1141,5 +1159,175 @@ func TestImportPreviewReflectsNormalizeColumnsCheckbox(t *testing.T) {
 	}
 	if !strings.Contains(fbRec.Body.String(), ">First Name</th>") {
 		t.Fatalf("expected fallback to original columns when ColumnsNormalized is empty, got: %s", fbRec.Body.String())
+	}
+}
+
+type fakeMarimo struct {
+	started    int
+	restarted  int
+	proxyCalls int
+	lastPath   string
+}
+
+func (m *fakeMarimo) EnsureStarted(_ context.Context) error {
+	m.started++
+	return nil
+}
+
+func (m *fakeMarimo) Restart(_ context.Context) error {
+	m.restarted++
+	return nil
+}
+
+func (m *fakeMarimo) Stop() {}
+
+func (m *fakeMarimo) Status() string { return "running" }
+
+func (m *fakeMarimo) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.proxyCalls++
+		m.lastPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html>marimo-ok</html>"))
+	})
+}
+
+func TestNotebooksWorkspaceSyncOpenRestartAndProxy(t *testing.T) {
+	notebooksDir := t.TempDir()
+	_ = os.Chmod(notebooksDir, 0o700)
+	dataDir := t.TempDir()
+	_ = os.Chmod(dataDir, 0o700)
+
+	fw := &fakeWorker{
+		datasets: []worker.Dataset{{
+			ID:         "ds1",
+			Name:       "raw_sales_data.csv",
+			SourceType: "csv",
+			Table:      "session.imported.raw_sales_data",
+			ShortTable: "imported.raw_sales_data",
+			Columns:    []worker.Column{{Name: "id", Type: "INTEGER"}},
+			RowCount:   10,
+			SchemaName: "imported",
+		}},
+	}
+	fm := &fakeMarimo{}
+	cfg := config.Config{
+		Host:                 "127.0.0.1",
+		Port:                 3000,
+		DataDir:              dataDir,
+		NotebooksDir:         notebooksDir,
+		MarimoEnabled:        true,
+		MarimoStartupTimeout: 5 * time.Second,
+		MaxUploadBytes:       10 * 1024 * 1024,
+		QueryTimeout:         5 * time.Second,
+		IngestTimeout:        10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)), web.WithMarimo(fm))
+
+	// 1. GET / includes #notebooks-shell and Notebooks nav button.
+	homeRec := httptest.NewRecorder()
+	srv.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", homeRec.Code)
+	}
+	homeBody := homeRec.Body.String()
+	if !strings.Contains(homeBody, `id="notebooks-shell"`) || !strings.Contains(homeBody, `hx-get="/workspace/notebooks"`) {
+		t.Fatalf("GET / missing notebooks shell or nav button")
+	}
+	csrfCookie := homeRec.Result().Cookies()[0]
+
+	// 2. GET /workspace/notebooks seeds welcome_studio.py, starts marimo, emits studio:show-notebooks.
+	nbRec := httptest.NewRecorder()
+	nbReq := httptest.NewRequest(http.MethodGet, testOrigin+"/workspace/notebooks", nil)
+	nbReq.AddCookie(csrfCookie)
+	srv.ServeHTTP(nbRec, nbReq)
+	if nbRec.Code != http.StatusOK {
+		t.Fatalf("GET /workspace/notebooks expected 200, got %d", nbRec.Code)
+	}
+	if fm.started != 1 {
+		t.Fatalf("expected EnsureStarted called once, got %d", fm.started)
+	}
+	if trig := nbRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:show-notebooks") {
+		t.Fatalf("expected studio:show-notebooks trigger, got %q", trig)
+	}
+	if _, err := os.Stat(filepath.Join(notebooksDir, "welcome_studio.py")); err != nil {
+		t.Fatalf("expected welcome_studio.py seeded: %v", err)
+	}
+
+	// 3. POST /notebooks-control/sync-datasets enforces CSRF.
+	noCSRF := httptest.NewRecorder()
+	srv.ServeHTTP(noCSRF, httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/sync-datasets", nil))
+	if noCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on sync-datasets, got %d", noCSRF.Code)
+	}
+	syncReq := httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/sync-datasets", nil)
+	syncReq.AddCookie(csrfCookie)
+	syncReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	syncRec := httptest.NewRecorder()
+	srv.ServeHTTP(syncRec, syncReq)
+	if syncRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on sync-datasets, got %d", syncRec.Code)
+	}
+	if trig := syncRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "Synced 1 table") {
+		t.Fatalf("expected sync toast trigger, got %q", trig)
+	}
+
+	// 4. POST /notebooks-control/open-sql writes a studio_query_*.py notebook and triggers URL with ?file=.
+	form := url.Values{"sql": {"SELECT * FROM imported.raw_sales_data"}}
+	openReq := httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/open-sql", strings.NewReader(form.Encode()))
+	openReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	openReq.AddCookie(csrfCookie)
+	openReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	openRec := httptest.NewRecorder()
+	srv.ServeHTTP(openRec, openReq)
+	if openRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on open-sql, got %d", openRec.Code)
+	}
+	if trig := openRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "/notebooks/?file=studio_query_") {
+		t.Fatalf("expected studio_query_ URL trigger, got %q", trig)
+	}
+	matches, _ := filepath.Glob(filepath.Join(notebooksDir, "studio_query_*.py"))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 studio_query_*.py file, got %v", matches)
+	}
+
+	// 5. POST /notebooks-control/restart restarts marimo and emits reload trigger.
+	restartReq := httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/restart", nil)
+	restartReq.AddCookie(csrfCookie)
+	restartReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	restartRec := httptest.NewRecorder()
+	srv.ServeHTTP(restartRec, restartReq)
+	if restartRec.Code != http.StatusOK || fm.restarted != 1 {
+		t.Fatalf("restart failed: code=%d restarted=%d", restartRec.Code, fm.restarted)
+	}
+	if trig := restartRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:reload-notebooks") {
+		t.Fatalf("expected studio:reload-notebooks trigger, got %q", trig)
+	}
+
+	// 6. /notebooks redirects to /notebooks/, and /notebooks/ delegates to marimo proxy handler.
+	redirRec := httptest.NewRecorder()
+	srv.ServeHTTP(redirRec, httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks", nil))
+	if redirRec.Code != http.StatusTemporaryRedirect || redirRec.Header().Get("Location") != "/notebooks/" {
+		t.Fatalf("expected 307 redirect /notebooks -> /notebooks/, got %d loc=%q", redirRec.Code, redirRec.Header().Get("Location"))
+	}
+	proxyRec := httptest.NewRecorder()
+	proxyReq := httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks/", nil)
+	proxyReq.AddCookie(csrfCookie)
+	srv.ServeHTTP(proxyRec, proxyReq)
+	if proxyRec.Code != http.StatusOK || fm.proxyCalls != 1 || fm.lastPath != "/notebooks/" {
+		t.Fatalf("unexpected proxy result: code=%d calls=%d path=%q", proxyRec.Code, fm.proxyCalls, fm.lastPath)
+	}
+	if xfo := proxyRec.Header().Get("X-Frame-Options"); xfo != "SAMEORIGIN" {
+		t.Fatalf("expected SAMEORIGIN on /notebooks/, got %q", xfo)
+	}
+
+	// 7. Switching back to tabular emits studio:hide-notebooks.
+	tabRec := httptest.NewRecorder()
+	srv.ServeHTTP(tabRec, httptest.NewRequest(http.MethodGet, testOrigin+"/workspace/tabular", nil))
+	if tabRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /workspace/tabular, got %d", tabRec.Code)
+	}
+	if trig := tabRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:hide-notebooks") {
+		t.Fatalf("expected studio:hide-notebooks trigger, got %q", trig)
 	}
 }

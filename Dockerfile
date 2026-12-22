@@ -16,9 +16,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 studio \
-    && mkdir -p /app /data /data/secrets \
+    && mkdir -p /app /data /data/secrets /data/notebooks \
     && chown -R studio:studio /app /data \
-    && chmod 0700 /data /data/secrets
+    && chmod 0700 /data /data/secrets /data/notebooks
 
 WORKDIR /app
 COPY --chown=studio:studio worker/pyproject.toml ./worker/

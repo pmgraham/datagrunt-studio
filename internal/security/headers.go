@@ -41,6 +41,11 @@ func RandomToken(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
+// IsNotebooksPath reports whether path targets the proxied marimo notebooks app.
+func IsNotebooksPath(path string) bool {
+	return path == "/notebooks" || strings.HasPrefix(path, "/notebooks/")
+}
+
 // HeadersMiddleware enforces strict CSP, clickjacking, MIME-sniffing, and cache headers.
 //
 // TODO(security): Datagrunt Studio is a single-user local loopback application (127.0.0.1).
@@ -55,20 +60,33 @@ func HeadersMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		csp := fmt.Sprintf(
-			"default-src 'self'; script-src 'self' 'nonce-%s'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
-			nonce,
-		)
 		h := w.Header()
-		h.Set("Content-Security-Policy", csp)
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		if strings.HasPrefix(r.URL.Path, "/static/") {
-			h.Set("Cache-Control", "public, max-age=3600")
+		if IsNotebooksPath(r.URL.Path) {
+			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: data: blob:; worker-src 'self' blob:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
+			h.Set("X-Frame-Options", "SAMEORIGIN")
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("Referrer-Policy", "same-origin")
+			h.Set("Permissions-Policy", "camera=(), geolocation=()")
+			if strings.HasPrefix(r.URL.Path, "/notebooks/assets/") {
+				h.Set("Cache-Control", "public, max-age=3600")
+			} else {
+				h.Set("Cache-Control", "no-store")
+			}
 		} else {
-			h.Set("Cache-Control", "no-store")
+			csp := fmt.Sprintf(
+				"default-src 'self'; script-src 'self' 'nonce-%s'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+				nonce,
+			)
+			h.Set("Content-Security-Policy", csp)
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("X-Frame-Options", "DENY")
+			h.Set("Referrer-Policy", "no-referrer")
+			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+			if strings.HasPrefix(r.URL.Path, "/static/") {
+				h.Set("Cache-Control", "public, max-age=3600")
+			} else {
+				h.Set("Cache-Control", "no-store")
+			}
 		}
 
 		ctx := context.WithValue(r.Context(), nonceKey, nonce)

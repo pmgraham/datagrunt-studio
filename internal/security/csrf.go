@@ -29,6 +29,45 @@ var mutatingMethods = map[string]bool{
 	http.MethodDelete: true,
 }
 
+var notebookAllowedMethods = map[string]bool{
+	http.MethodGet:     true,
+	http.MethodHead:    true,
+	http.MethodPost:    true,
+	http.MethodPut:     true,
+	http.MethodPatch:   true,
+	http.MethodDelete:  true,
+	http.MethodOptions: true,
+}
+
+var notebookMutatingMethods = map[string]bool{
+	http.MethodPost:   true,
+	http.MethodPut:    true,
+	http.MethodPatch:  true,
+	http.MethodDelete: true,
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+}
+
+func issueCSRFCookie(w http.ResponseWriter, r *http.Request, trustHTTPSProxy bool) (string, error) {
+	token, err := RandomToken(32)
+	if err != nil {
+		return "", err
+	}
+	isSecure := r.TLS != nil || (trustHTTPSProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
+	http.SetCookie(w, &http.Cookie{
+		Name:     csrfCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isSecure,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   8 * 60 * 60, // 8h bounded session lifetime
+	})
+	return token, nil
+}
+
 // IsCrossSite checks Sec-Fetch-Site and Origin headers against the request host.
 func IsCrossSite(r *http.Request) bool {
 	if sfs := strings.TrimSpace(strings.ToLower(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
@@ -56,6 +95,40 @@ func CSRFMiddleware(next http.Handler) http.Handler {
 func CSRFMiddlewareWithOptions(trustHTTPSProxy bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if IsNotebooksPath(r.URL.Path) {
+				if !notebookAllowedMethods[r.Method] {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				if IsCrossSite(r) {
+					http.Error(w, "cross-site request blocked", http.StatusForbidden)
+					return
+				}
+
+				token := ""
+				if c, err := r.Cookie(csrfCookieName); err == nil && len(c.Value) >= 32 {
+					token = c.Value
+				}
+
+				if notebookMutatingMethods[r.Method] || isWebSocketUpgrade(r) {
+					if token == "" {
+						http.Error(w, "missing CSRF session cookie", http.StatusForbidden)
+						return
+					}
+				} else if (r.Method == http.MethodGet || r.Method == http.MethodHead) && token == "" {
+					generated, err := issueCSRFCookie(w, r, trustHTTPSProxy)
+					if err != nil {
+						http.Error(w, "internal security error", http.StatusInternalServerError)
+						return
+					}
+					token = generated
+				}
+
+				ctx := context.WithValue(r.Context(), csrfKey, token)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+
 			if !allowedMethods[r.Method] {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
@@ -85,22 +158,12 @@ func CSRFMiddlewareWithOptions(trustHTTPSProxy bool) func(http.Handler) http.Han
 					return
 				}
 			} else if token == "" {
-				generated, err := RandomToken(32)
+				generated, err := issueCSRFCookie(w, r, trustHTTPSProxy)
 				if err != nil {
 					http.Error(w, "internal security error", http.StatusInternalServerError)
 					return
 				}
 				token = generated
-				isSecure := r.TLS != nil || (trustHTTPSProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
-				http.SetCookie(w, &http.Cookie{
-					Name:     csrfCookieName,
-					Value:    token,
-					Path:     "/",
-					HttpOnly: true,
-					Secure:   isSecure,
-					SameSite: http.SameSiteLaxMode,
-					MaxAge:   8 * 60 * 60, // 8h bounded session lifetime
-				})
 			}
 
 			ctx := context.WithValue(r.Context(), csrfKey, token)

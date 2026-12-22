@@ -129,8 +129,56 @@
     if (importDialog && importDialog.open) importDialog.close();
   });
 
+  // Marimo notebooks shell toggling and lazy iframe loading (same-origin guard).
+  function showNotebooksShell(url, forceReload, navigate) {
+    const main = document.getElementById("workspace-main");
+    const shell = document.getElementById("notebooks-shell");
+    if (!shell) return;
+    const frame = document.getElementById("marimo-frame");
+    const popout = document.getElementById("marimo-popout");
+    if (main) main.hidden = true;
+    shell.hidden = false;
+    if (typeof url === "string" && url.startsWith("/notebooks/")) {
+      const shouldLoad =
+        forceReload ||
+        !frame ||
+        !frame.dataset.loadedUrl ||
+        (navigate && frame.dataset.loadedUrl !== url);
+      if (frame && shouldLoad) {
+        if (popout) popout.setAttribute("href", url);
+        frame.dataset.loadedUrl = url;
+        frame.setAttribute("src", url);
+      } else if (popout && frame && frame.dataset.loadedUrl) {
+        popout.setAttribute("href", frame.dataset.loadedUrl);
+      }
+    }
+  }
+
+  function hideNotebooksShell() {
+    const main = document.getElementById("workspace-main");
+    const shell = document.getElementById("notebooks-shell");
+    if (shell) shell.hidden = true;
+    if (main) main.hidden = false;
+  }
+
+  document.addEventListener("studio:show-notebooks", (evt) => {
+    const detail = evt.detail || {};
+    showNotebooksShell(detail.url || "/notebooks/", false, Boolean(detail.navigate));
+  });
+
+  document.addEventListener("studio:reload-notebooks", (evt) => {
+    showNotebooksShell((evt.detail && evt.detail.url) || "/notebooks/", true, true);
+  });
+
+  document.addEventListener("studio:hide-notebooks", () => {
+    hideNotebooksShell();
+  });
+
   // Global delegated click actions (zero inline onclick handlers under strict CSP).
   document.addEventListener("click", (evt) => {
+    if (evt.target.closest('[hx-get="/workspace/tabular"], [hx-get="/workspace/pdf"], [hx-post="/session/reset"]')) {
+      hideNotebooksShell();
+    }
     const btn = evt.target.closest("[data-action]");
     if (!btn) return;
     const action = btn.dataset.action;

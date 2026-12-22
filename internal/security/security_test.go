@@ -272,3 +272,254 @@ func TestCSRFMiddlewareWithOptionsTrustHTTPSProxy(t *testing.T) {
 		t.Fatal("expected Secure=true when r.TLS != nil")
 	}
 }
+
+func TestIsNotebooksPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/notebooks", true},
+		{"/notebooks/", true},
+		{"/notebooks/ws", true},
+		{"/notebooks/assets/foo.js", true},
+		{"/", false},
+		{"/notebooks-control/restart", false},
+		{"/notebooksfoo", false},
+	}
+	for _, tc := range cases {
+		if got := security.IsNotebooksPath(tc.path); got != tc.want {
+			t.Errorf("IsNotebooksPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestHeadersMiddlewarePathScopedNotebooksAndControlRoutes(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if security.Nonce(r.Context()) == "" {
+			t.Error("expected nonce in context")
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	h := security.HeadersMiddleware(okHandler)
+
+	// Regular route keeps strict nonce CSP with frame-src 'self'.
+	for _, path := range []string{"/", "/query/run", "/notebooks-control/restart"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		csp := rec.Header().Get("Content-Security-Policy")
+		if strings.Contains(csp, "unsafe-inline") || strings.Contains(csp, "unsafe-eval") {
+			t.Fatalf("%s CSP must remain strict: %s", path, csp)
+		}
+		if !strings.Contains(csp, "frame-src 'self'") {
+			t.Fatalf("%s CSP missing frame-src 'self': %s", path, csp)
+		}
+		if !strings.Contains(csp, "frame-ancestors 'none'") {
+			t.Fatalf("%s CSP missing frame-ancestors 'none': %s", path, csp)
+		}
+		if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+			t.Fatalf("%s expected X-Frame-Options DENY, got %q", path, got)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("%s expected Referrer-Policy no-referrer, got %q", path, got)
+		}
+		if got := rec.Header().Get("Permissions-Policy"); got != "camera=(), microphone=(), geolocation=()" {
+			t.Fatalf("%s unexpected Permissions-Policy: %q", path, got)
+		}
+	}
+
+	// /notebooks/ and /notebooks/assets/app.js get scoped headers.
+	wantNotebooksCSP := "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss: data: blob:; worker-src 'self' blob:; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+	nbCases := []struct {
+		path      string
+		wantCache string
+	}{
+		{"/notebooks/", "no-store"},
+		{"/notebooks/assets/app.js", "public, max-age=3600"},
+	}
+	for _, tc := range nbCases {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if got := rec.Header().Get("Content-Security-Policy"); got != wantNotebooksCSP {
+			t.Fatalf("%s CSP mismatch:\ngot:  %s\nwant: %s", tc.path, got, wantNotebooksCSP)
+		}
+		if got := rec.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+			t.Fatalf("%s expected X-Frame-Options SAMEORIGIN, got %q", tc.path, got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("%s expected X-Content-Type-Options nosniff, got %q", tc.path, got)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("%s expected Referrer-Policy same-origin, got %q", tc.path, got)
+		}
+		if got := rec.Header().Get("Permissions-Policy"); got != "camera=(), geolocation=()" {
+			t.Fatalf("%s unexpected Permissions-Policy: %q", tc.path, got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != tc.wantCache {
+			t.Fatalf("%s expected Cache-Control %q, got %q", tc.path, tc.wantCache, got)
+		}
+	}
+}
+
+func TestCSRFMiddlewareNotebooksScopedAndControlStrict(t *testing.T) {
+	h := security.CSRFMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Disallowed method on /notebooks/* -> 405
+	recTrace := httptest.NewRecorder()
+	h.ServeHTTP(recTrace, httptest.NewRequest(http.MethodTrace, "/notebooks/", nil))
+	if recTrace.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for TRACE /notebooks/, got %d", recTrace.Code)
+	}
+
+	// Same-origin GET issues studio_csrf cookie
+	getReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/notebooks/", nil)
+	getReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin GET /notebooks/, got %d", getRec.Code)
+	}
+	cookies := getRec.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("expected studio_csrf cookie on GET /notebooks/")
+	}
+	csrfCookie := cookies[0]
+	if csrfCookie.Name != "studio_csrf" || !csrfCookie.HttpOnly || csrfCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unexpected CSRF cookie: %+v", csrfCookie)
+	}
+
+	// Cross-site blocked on GET, POST, and WebSocket upgrade
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		ws     bool
+		origin string
+		sfs    string
+	}{
+		{"cross-site GET", http.MethodGet, "/notebooks/", false, "", "cross-site"},
+		{"cross-site POST", http.MethodPost, "/notebooks/api/run", false, "", "cross-site"},
+		{"cross-site WS", http.MethodGet, "/notebooks/ws", true, "", "cross-site"},
+		{"invalid origin WS", http.MethodGet, "/notebooks/ws", true, "http://evil.example", ""},
+	} {
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:3000"+tc.path, nil)
+		req.AddCookie(csrfCookie)
+		if tc.ws {
+			req.Header.Set("Upgrade", "websocket")
+		}
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.sfs != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.sfs)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected 403, got %d", tc.name, rec.Code)
+		}
+	}
+
+	// Missing studio_csrf cookie blocked on POST/PUT/PATCH/DELETE and WebSocket upgrade
+	for _, tc := range []struct {
+		method string
+		path   string
+		ws     bool
+	}{
+		{http.MethodPost, "/notebooks/api/run", false},
+		{http.MethodPut, "/notebooks/api/file", false},
+		{http.MethodPatch, "/notebooks/api/file", false},
+		{http.MethodDelete, "/notebooks/api/file", false},
+		{http.MethodGet, "/notebooks/ws", true},
+	} {
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:3000"+tc.path, nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		if tc.ws {
+			req.Header.Set("Upgrade", "WebSocket")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("missing cookie %s %s (ws=%v): expected 403, got %d", tc.method, tc.path, tc.ws, rec.Code)
+		}
+	}
+
+	// Allowed same-origin methods and WebSocket upgrade with studio_csrf cookie (no X-CSRF-Token header)
+	for _, tc := range []struct {
+		method string
+		path   string
+		ws     bool
+	}{
+		{http.MethodPost, "/notebooks/api/run", false},
+		{http.MethodPut, "/notebooks/api/file", false},
+		{http.MethodPatch, "/notebooks/api/file", false},
+		{http.MethodDelete, "/notebooks/api/file", false},
+		{http.MethodOptions, "/notebooks/api/file", false},
+		{http.MethodGet, "/notebooks/ws", true},
+	} {
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:3000"+tc.path, nil)
+		req.AddCookie(csrfCookie)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		if tc.ws {
+			req.Header.Set("Upgrade", "websocket")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid cookie %s %s (ws=%v): expected 200, got %d", tc.method, tc.path, tc.ws, rec.Code)
+		}
+	}
+
+	// /notebooks-control/restart remains strict: PUT -> 405, POST without X-CSRF-Token -> 403
+	ctrlPut := httptest.NewRecorder()
+	h.ServeHTTP(ctrlPut, httptest.NewRequest(http.MethodPut, "http://127.0.0.1:3000/notebooks-control/restart", nil))
+	if ctrlPut.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for PUT /notebooks-control/restart, got %d", ctrlPut.Code)
+	}
+	ctrlPost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3000/notebooks-control/restart", nil)
+	ctrlPost.AddCookie(csrfCookie)
+	ctrlPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	ctrlPostRec := httptest.NewRecorder()
+	h.ServeHTTP(ctrlPostRec, ctrlPost)
+	if ctrlPostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for POST /notebooks-control/restart without X-CSRF-Token, got %d", ctrlPostRec.Code)
+	}
+}
+
+func TestRateLimiterMiddlewareExemptsStaticAndNotebookAssets(t *testing.T) {
+	rl := security.NewRateLimiter(0.01, 1)
+	h := rl.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Exhaust the single token on a normal route.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on first normal request, got %d", rec1.Code)
+	}
+
+	// Normal route is now rate limited.
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/query", nil))
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on second normal request, got %d", rec2.Code)
+	}
+
+	// POST /notebooks/api/* is also rate limited.
+	recAPI := httptest.NewRecorder()
+	h.ServeHTTP(recAPI, httptest.NewRequest(http.MethodPost, "/notebooks/api/run", nil))
+	if recAPI.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on POST /notebooks/api/run, got %d", recAPI.Code)
+	}
+
+	// GET /static/* and GET /notebooks/assets/* remain exempt.
+	for _, path := range []string{"/static/app.js", "/notebooks/assets/bundle.js"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for exempt asset %s, got %d", path, rec.Code)
+		}
+	}
+}

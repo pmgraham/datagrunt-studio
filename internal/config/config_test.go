@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pmgraham/datagrunt-studio/internal/config"
 )
@@ -223,5 +224,92 @@ func TestLoadValidatesWorkerURL(t *testing.T) {
 				t.Fatalf("expected invalid STUDIO_WORKER_URL %q to fail", raw)
 			}
 		})
+	}
+}
+
+func TestLoadNotebooksDirAndMarimoConfig(t *testing.T) {
+	dataDir := t.TempDir()
+	secretsDir := t.TempDir()
+	t.Setenv("STUDIO_HOST", "127.0.0.1")
+	t.Setenv("STUDIO_ALLOW_NON_LOOPBACK", "")
+	t.Setenv("STUDIO_DATA_DIR", dataDir)
+	t.Setenv("STUDIO_SECRETS_DIR", secretsDir)
+	t.Setenv("STUDIO_WORKER_URL", "")
+	t.Setenv("STUDIO_NOTEBOOKS_DIR", "")
+	t.Setenv("STUDIO_MARIMO_ENABLED", "")
+	t.Setenv("STUDIO_MARIMO_STARTUP_TIMEOUT", "")
+
+	// Defaults: <DataDir>/notebooks (0700), MarimoEnabled=true, MarimoStartupTimeout=30s.
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load defaults failed: %v", err)
+	}
+	wantNotebooks := filepath.Join(dataDir, "notebooks")
+	if cfg.NotebooksDir != wantNotebooks {
+		t.Fatalf("default NotebooksDir = %q, want %q", cfg.NotebooksDir, wantNotebooks)
+	}
+	info, err := os.Stat(cfg.NotebooksDir)
+	if err != nil {
+		t.Fatalf("stat default NotebooksDir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("default NotebooksDir perm = %o, want 0700", perm)
+	}
+	if !cfg.MarimoEnabled {
+		t.Fatal("expected MarimoEnabled to default to true")
+	}
+	if cfg.MarimoStartupTimeout != config.DefaultMarimoStartupTimeout {
+		t.Fatalf("default MarimoStartupTimeout = %v, want %v", cfg.MarimoStartupTimeout, config.DefaultMarimoStartupTimeout)
+	}
+
+	// Custom STUDIO_NOTEBOOKS_DIR, STUDIO_MARIMO_ENABLED=0, STUDIO_MARIMO_STARTUP_TIMEOUT=45.
+	customNotebooks := filepath.Join(t.TempDir(), "custom-notebooks")
+	t.Setenv("STUDIO_NOTEBOOKS_DIR", customNotebooks)
+	t.Setenv("STUDIO_MARIMO_ENABLED", "0")
+	t.Setenv("STUDIO_MARIMO_STARTUP_TIMEOUT", "45")
+	cfg, err = config.Load()
+	if err != nil {
+		t.Fatalf("Load custom marimo config failed: %v", err)
+	}
+	if cfg.NotebooksDir != customNotebooks {
+		t.Fatalf("NotebooksDir = %q, want %q", cfg.NotebooksDir, customNotebooks)
+	}
+	info, err = os.Stat(cfg.NotebooksDir)
+	if err != nil {
+		t.Fatalf("stat custom NotebooksDir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("custom NotebooksDir perm = %o, want 0700", perm)
+	}
+	if cfg.MarimoEnabled {
+		t.Fatal("expected MarimoEnabled to be false when STUDIO_MARIMO_ENABLED=0")
+	}
+	if cfg.MarimoStartupTimeout != 45*time.Second {
+		t.Fatalf("MarimoStartupTimeout = %v, want 45s", cfg.MarimoStartupTimeout)
+	}
+
+	// Out-of-range startup timeout must fail.
+	t.Setenv("STUDIO_MARIMO_STARTUP_TIMEOUT", "4")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("expected STUDIO_MARIMO_STARTUP_TIMEOUT=4 to fail")
+	}
+	t.Setenv("STUDIO_MARIMO_STARTUP_TIMEOUT", "301")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("expected STUDIO_MARIMO_STARTUP_TIMEOUT=301 to fail")
+	}
+	t.Setenv("STUDIO_MARIMO_STARTUP_TIMEOUT", "")
+
+	// Symlinked STUDIO_NOTEBOOKS_DIR must be rejected.
+	realDir := filepath.Join(t.TempDir(), "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symLink := filepath.Join(t.TempDir(), "sym-notebooks")
+	if err := os.Symlink(realDir, symLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STUDIO_NOTEBOOKS_DIR", symLink)
+	if _, err := config.Load(); err == nil {
+		t.Fatal("expected symlinked STUDIO_NOTEBOOKS_DIR to be rejected")
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/a-h/templ"
 	"github.com/pmgraham/datagrunt-studio/internal/config"
+	"github.com/pmgraham/datagrunt-studio/internal/marimo"
 	"github.com/pmgraham/datagrunt-studio/internal/secrets"
 	"github.com/pmgraham/datagrunt-studio/internal/security"
 	"github.com/pmgraham/datagrunt-studio/internal/sqlgen"
@@ -24,17 +25,28 @@ const (
 	configDefaultPDFTimeout = 180 * time.Second
 )
 
+// ServerOption configures optional components on a Server.
+type ServerOption func(*Server)
+
+// WithMarimo wires a managed marimo sidecar manager into the Server.
+func WithMarimo(mgr marimo.Manager) ServerOption {
+	return func(s *Server) {
+		s.marimo = mgr
+	}
+}
+
 // Server wires HTTP routes, security middleware, and the managed Python worker client.
 type Server struct {
 	cfg     config.Config
 	worker  worker.Client
+	marimo  marimo.Manager
 	secrets *secrets.Store
 	logger  *slog.Logger
 	handler http.Handler
 }
 
 // NewServer constructs a fully wired Datagrunt Studio HTTP server.
-func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Server {
+func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger, opts ...ServerOption) *Server {
 	secretsDir := cfg.SecretsDir
 	if secretsDir == "" {
 		secretsDir = cfg.DataDir
@@ -44,6 +56,11 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Se
 		worker:  client,
 		secrets: secrets.NewStore(secretsDir),
 		logger:  logger,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -71,6 +88,15 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger) *Se
 
 	mux.HandleFunc("GET /workspace/tabular", s.handleWorkspaceTabular)
 	mux.HandleFunc("GET /workspace/pdf", s.handleWorkspacePDF)
+	mux.HandleFunc("GET /workspace/notebooks", s.handleWorkspaceNotebooks)
+	mux.HandleFunc("POST /notebooks-control/sync-datasets", s.handleSyncNotebookDatasets)
+	mux.HandleFunc("POST /notebooks-control/open-sql", s.handleOpenSQLInMarimo)
+	mux.HandleFunc("POST /notebooks-control/restart", s.handleRestartMarimo)
+	mux.HandleFunc("/notebooks", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/notebooks/", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/notebooks/{path...}", s.handleNotebooksProxy)
+
 	mux.HandleFunc("POST /pdf/extract", s.handleExtractPDF)
 	mux.HandleFunc("GET /pdf/{id}/select", s.handleSelectPDF)
 	mux.HandleFunc("DELETE /pdf/{id}", s.handleDeletePDF)
@@ -174,6 +200,7 @@ func (s *Server) buildPageVM(ctx context.Context) (ui.PageVM, error) {
 	vm := ui.PageVM{
 		DatagruntVersion:   health.DatagruntVersion,
 		WorkspaceMode:      "tabular",
+		MarimoEnabled:      s.marimoAvailable(),
 		ConfiguredKeyCount: s.secrets.ConfiguredSecretCount(),
 		Datasets:           datasets,
 		Workbench: ui.WorkbenchVM{

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hmac
+import json
+import os
 import re
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -20,12 +23,12 @@ from starlette.background import BackgroundTask
 
 from studio_worker import datagrunt_service as svc
 from studio_worker import pdf_service as pdf_svc
-from studio_worker.config import Settings
+from studio_worker.config import Settings, ensure_private_dir
 from studio_worker.error_reporting import http_error
 from studio_worker.pdf_registry import PDFRecord
 from studio_worker.query_engine import ExportWriteError
 from studio_worker.session import StudioSession
-from studio_worker.session_registry import Dataset
+from studio_worker.session_registry import Dataset, sanitize_ident
 
 _STAGED_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -173,6 +176,26 @@ def _cleanup_paths(*paths: Path) -> None:
             p.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _write_private_file(path: Path, content: str) -> None:
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    closed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            closed = True
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        if not closed:
+            os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -521,6 +544,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             filename=f"{safe_stem}.{ext}",
             background=BackgroundTask(_cleanup_paths, *cleanup),
         )
+
+    @app.post("/datasets/sync-parquet")
+    def sync_datasets_parquet() -> dict[str, Any]:
+        try:
+            notebook_data_dir = session.notebook_data_dir
+            ensure_private_dir(notebook_data_dir, strict_ownership=False)
+            keep_paths: set[Path] = set()
+            synced_entries: list[dict[str, Any]] = []
+
+            for ds in session.registry.list():
+                schema_part = sanitize_ident(ds.schema_name).lower() or "imported"
+                table_part = sanitize_ident(ds.table.split(".")[-1]).lower() or "dataset"
+                schema_dir = notebook_data_dir / schema_part
+                ensure_private_dir(schema_dir, strict_ownership=False)
+                tmp_path = schema_dir / f".{table_part}.{uuid.uuid4().hex}.tmp.parquet"
+                dest_path = schema_dir / f"{table_part}.parquet"
+                try:
+                    session.engine.export_parquet(session.engine.table_select_sql(ds.table), tmp_path)
+                    os.chmod(tmp_path, 0o600)
+                    os.replace(tmp_path, dest_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                keep_paths.add(dest_path.resolve())
+                parts = ds.table.split(".")
+                short = ".".join(parts[1:]) if len(parts) == 3 else ds.table
+                synced_entries.append(
+                    {
+                        "short_table": short,
+                        "schema_name": ds.schema_name,
+                        "table_name": table_part,
+                        "relative_path": f"_studio_data/{schema_part}/{table_part}.parquet",
+                        "row_count": ds.row_count,
+                        "columns": [{"name": c.name, "type": c.type} for c in ds.columns],
+                    }
+                )
+
+            # Remove stale parquet files no longer backed by registered datasets.
+            for existing in list(notebook_data_dir.rglob("*.parquet")):
+                if existing.is_symlink() or existing.resolve() not in keep_paths:
+                    existing.unlink(missing_ok=True)
+
+            # Remove empty schema subdirectories bottom-up.
+            subdirs = sorted(
+                (d for d in notebook_data_dir.rglob("*") if d.is_dir() and not d.is_symlink()),
+                reverse=True,
+            )
+            for subdir in subdirs:
+                try:
+                    subdir.rmdir()
+                except OSError:
+                    pass
+
+            manifest_path = notebook_data_dir / "manifest.json"
+            _write_private_file(manifest_path, json.dumps({"datasets": synced_entries}, indent=2) + "\n")
+            return {"datasets": synced_entries, "count": len(synced_entries)}
+        except Exception as exc:
+            raise http_error(500, "Could not sync datasets for notebooks", exc) from exc
 
     @app.post("/session/reset")
     def reset_session() -> dict[str, Any]:

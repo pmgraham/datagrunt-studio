@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from studio_worker import datagrunt_service as svc
-from studio_worker.config import Settings, load_settings
+from studio_worker.config import Settings, ensure_private_dir, load_settings
 from studio_worker.pdf_registry import PDFRegistry
 from studio_worker.query_engine import QueryEngine
 from studio_worker.session_registry import SessionRegistry
@@ -19,12 +19,16 @@ class StudioSession:
         self.upload_dir = self.settings.data_dir / "uploads"
         self.export_dir = self.settings.data_dir / "exports"
         self.pdf_dir = self.settings.data_dir / "pdfs"
+        self.notebooks_dir = self.settings.notebooks_dir or (self.settings.data_dir / "notebooks")
+        self.notebook_data_dir = self.notebooks_dir / "_studio_data"
         for private_dir in (self.db_dir, self.parquet_dir, self.export_dir):
             private_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             private_dir.chmod(0o700)
+        ensure_private_dir(self.notebooks_dir, strict_ownership=False)
+        ensure_private_dir(self.notebook_data_dir, strict_ownership=False)
         self._engine = QueryEngine(
             self.db_dir / "session.duckdb",
-            allowed_dirs=(self.parquet_dir, self.export_dir),
+            allowed_dirs=(self.parquet_dir, self.export_dir, self.notebook_data_dir),
         )
         self._registry = SessionRegistry(self._engine)
         self.pdfs = PDFRegistry()

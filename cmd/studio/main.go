@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pmgraham/datagrunt-studio/internal/config"
+	"github.com/pmgraham/datagrunt-studio/internal/marimo"
 	"github.com/pmgraham/datagrunt-studio/internal/web"
 	"github.com/pmgraham/datagrunt-studio/internal/worker"
 )
@@ -43,7 +44,14 @@ func main() {
 	}
 	defer sup.Stop()
 
-	studioHandler := web.NewServer(cfg, client, logger)
+	var serverOpts []web.ServerOption
+	if cfg.MarimoEnabled {
+		marimoSup := marimo.NewSupervisor(cfg, logger)
+		defer marimoSup.Stop()
+		serverOpts = append(serverOpts, web.WithMarimo(marimoSup))
+	}
+
+	studioHandler := web.NewServer(cfg, client, logger, serverOpts...)
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           studioHandler,

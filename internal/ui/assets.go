@@ -202,15 +202,15 @@ func FormatCount(n int) string {
 
 // WorkbenchVM holds state for rendering the tabbed workbench panel.
 type WorkbenchVM struct {
-	ActiveTab    string // sql, clean, join, python
-	SQL          string
-	Datasets     []worker.Dataset
-	SelectedID   string
-	CleanTable   string
-	JoinLeft     string
-	JoinRight    string
-	PythonCode   string
-	CastTypes    []string
+	ActiveTab  string // sql, clean, join, python
+	SQL        string
+	Datasets   []worker.Dataset
+	SelectedID string
+	CleanTable string
+	JoinLeft   string
+	JoinRight  string
+	PythonCode string
+	CastTypes  []string
 }
 
 // ResultsVM holds state for rendering the results grid and pagination toolbar.
@@ -235,7 +235,8 @@ type ResultsVM struct {
 // PageVM is the top-level view model for the Studio workspace page.
 type PageVM struct {
 	DatagruntVersion   string
-	WorkspaceMode      string // "tabular" or "pdf"
+	WorkspaceMode      string // "tabular", "pdf", or "notebooks"
+	MarimoEnabled      bool
 	ConfiguredKeyCount int
 	Datasets           []worker.Dataset
 	ActiveDatasetID    string

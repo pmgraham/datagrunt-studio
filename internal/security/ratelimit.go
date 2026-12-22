@@ -2,6 +2,7 @@ package security
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -54,6 +55,10 @@ func (rl *RateLimiter) Allow(now time.Time) bool {
 // Middleware enforces the token bucket and returns HTTP 429 when exhausted.
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/static/") || strings.HasPrefix(r.URL.Path, "/notebooks/assets/")) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if !rl.Allow(time.Now()) {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
