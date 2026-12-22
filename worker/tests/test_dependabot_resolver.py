@@ -5589,3 +5589,268 @@ def test_real_git_repo_existing_issue_pr_conflict_rebuilds_and_merges(
         ["git", "--git-dir", str(origin_dir), "rev-parse", "fix/dependabot-issue-990^"]
     )
     assert rebuilt_parent == new_main_sha
+
+
+def test_python_extras_normalization_in_ecosystem_inference_and_uv_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert dr._strip_py_extras("datagrunt[pdf,rationalize]") == "datagrunt"
+    assert dr._strip_py_extras("fastapi") == "fastapi"
+    assert dr._strip_py_extras("  python_multipart [standard]  ") == "python_multipart"
+
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    pyproject = worker_dir / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "w"\ndependencies = [\n'
+        '    "datagrunt[pdf,rationalize]>=0.1.0,<1.0",\n'
+        '    "my-lib>=1.0.0",\n'
+        "]\n",
+        encoding="utf-8",
+    )
+
+    assert dr._infer_ecosystem_from_repo(tmp_path, "datagrunt[pdf,rationalize]") == "uv"
+    assert dr._infer_ecosystem_from_repo(tmp_path, "my_lib[extra]") == "uv"
+
+    monkeypatch.setattr(dr.shutil, "which", lambda name: f"/usr/bin/{name}")
+    uv_cmds: list[list[str]] = []
+
+    def fake_uv_run(cmd, cwd=None, *, timeout=30.0, env=None):
+        uv_cmds.append(list(cmd))
+        return 0, "synced", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_uv_run)
+
+    ok, msg = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("datagrunt[pdf,rationalize]", "0.1.0", "0.2.0", "uv", "minor"),
+        repo="pmgraham/datagrunt-studio",
+        gh_env={},
+    )
+    assert ok is True
+    assert "datagrunt" in msg
+    updated_toml = pyproject.read_text(encoding="utf-8")
+    assert '"datagrunt[pdf,rationalize]>=0.2.0,<1.0"' in updated_toml
+    assert uv_cmds == [["/usr/bin/uv", "sync", "--upgrade-package", "datagrunt", "--extra", "dev"]]
+
+
+def test_parse_dependency_update_unicode_and_ascii_arrows() -> None:
+    unicode_from_to = dr.parse_dependency_update(
+        "Bump datagrunt[pdf,rationalize] from 0.1.0 → 0.2.0 in /worker",
+        "",
+        ["worker/pyproject.toml"],
+    )
+    assert unicode_from_to == dr.DependencyUpdate(
+        package="datagrunt[pdf,rationalize]",
+        from_version="0.1.0",
+        to_version="0.2.0",
+        ecosystem="uv",
+        bump_type="minor",
+    )
+
+    unicode_to_only = dr.parse_dependency_update(
+        "Update fastapi → 0.116.0 in /worker",
+        "",
+        ["worker/pyproject.toml"],
+    )
+    assert unicode_to_only.package == "fastapi"
+    assert unicode_to_only.to_version == "0.116.0"
+    assert unicode_to_only.ecosystem == "uv"
+
+    ascii_from_to = dr.parse_dependency_update(
+        "Upgrade actions/checkout from v4 -> v5",
+        "",
+        [".github/workflows/ci.yml"],
+    )
+    assert ascii_from_to.package == "actions/checkout"
+    assert ascii_from_to.from_version == "v4"
+    assert ascii_from_to.to_version == "v5"
+    assert ascii_from_to.bump_type == "major"
+
+    body_unicode = dr.parse_dependency_update(
+        "Security advisory",
+        "Upgrades duckdb from 1.0.0 → 2.0.0.",
+        ["worker/pyproject.toml"],
+    )
+    assert body_unicode.package == "duckdb"
+    assert body_unicode.from_version == "1.0.0"
+    assert body_unicode.to_version == "2.0.0"
+    assert body_unicode.bump_type == "major"
+
+
+def test_compare_before_after_snapshots_fails_closed_on_before_errors() -> None:
+    before_with_errors = _make_snapshot(
+        label="before",
+        errors=("go test failed to compile", "pytest timed out"),
+    )
+    after_clean = _make_snapshot(label="after")
+
+    report = dr.compare_before_after_snapshots(before_with_errors, after_clean)
+    assert report.has_functional_loss is True
+    assert any(
+        "Before-snapshot recorded execution errors: go test failed to compile; pytest timed out" in reason
+        for reason in report.reasons
+    )
+
+
+def test_rebuild_and_retry_issue_pr_merge_waits_for_head_ref_oid_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    old_oid = "1111111111111111111111111111111111111111"
+    pushed_sha = "2222222222222222222222222222222222222222"
+    issue_meta = {
+        "number": 995,
+        "title": "Bump fastapi from 0.115.0 to 0.116.0 in /worker",
+        "body": "Update fastapi",
+        "author": {"login": "dependabot[bot]"},
+        "labels": [],
+        "state": "OPEN",
+    }
+    update = dr.DependencyUpdate("fastapi", "0.115.0", "0.116.0", "uv", "minor")
+
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", lambda *_a, **_kw: (True, "Updated uv"))
+    monkeypatch.setattr(dr, "_get_worktree_changed_files", lambda _wt: ["worker/pyproject.toml"])
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(
+        dr,
+        "detect_breaking_changes",
+        lambda *_a, **_kw: dr.BreakingChangeReport(False, "high", (), (), False, None),
+    )
+
+    pr_view_calls = 0
+    seen_approve_metas: list[dict[str, object]] = []
+    real_approve = dr._approve_and_merge_pr
+
+    def spy_approve(
+        repo_arg: str,
+        pr_num_arg: int,
+        pr_meta_arg: dict[str, object],
+        audit_body_arg: str,
+        *,
+        gh_env,
+        expect_checks: bool = False,
+        head_branch: str | None = None,
+        max_attempts: int = 20,
+        max_total_seconds: float = 1500.0,
+    ):
+        seen_approve_metas.append(dict(pr_meta_arg))
+        return real_approve(
+            repo_arg,
+            pr_num_arg,
+            pr_meta_arg,
+            audit_body_arg,
+            gh_env=gh_env,
+            expect_checks=expect_checks,
+            head_branch=head_branch,
+            max_attempts=max_attempts,
+            max_total_seconds=max_total_seconds,
+        )
+
+    monkeypatch.setattr(dr, "_approve_and_merge_pr", spy_approve)
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal pr_view_calls
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "FETCH_HEAD"]:
+                return 0, "0000000000000000000000000000000000000000", ""
+            if argv[1:3] == ["rev-parse", "HEAD"]:
+                return 0, pushed_sha, ""
+            return 0, "", ""
+        sub = argv[1:3]
+        if sub == ["pr", "view"]:
+            pr_view_calls += 1
+            if pr_view_calls == 1:
+                # Stale GitHub view immediately after force-with-lease
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "state": "OPEN",
+                            "mergeStateStatus": "DIRTY",
+                            "headRefName": "fix/dependabot-issue-995",
+                            "headRefOid": old_oid,
+                            "labels": [],
+                        }
+                    ),
+                    "",
+                )
+            if pr_view_calls == 2:
+                # headRefOid updated, mergeability still computing
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "state": "OPEN",
+                            "mergeStateStatus": "UNKNOWN",
+                            "headRefName": "fix/dependabot-issue-995",
+                            "headRefOid": pushed_sha,
+                            "labels": [],
+                        }
+                    ),
+                    "",
+                )
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "headRefName": "fix/dependabot-issue-995",
+                        "headRefOid": pushed_sha,
+                        "labels": [],
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            return (
+                0,
+                json.dumps([{"name": "Python worker (pytest + ruff)", "bucket": "pass", "workflow": "CI"}]),
+                "",
+            )
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        if sub == ["issue", "close"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+
+    res = dr._rebuild_and_retry_issue_pr_merge(
+        repo,
+        995,
+        996,
+        tmp_path,
+        "fix/dependabot-issue-995",
+        update,
+        issue_meta,
+        "Update fastapi",
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+        is_existing_pr=False,
+    )
+    assert res.action == "merged"
+    assert res.merged is True
+    assert res.closed is True
+    assert res.details["conflict_rebuilds"] == 1
+    assert pr_view_calls == 3
+    assert sleeps == [2.0, 2.0]
+    assert len(seen_approve_metas) == 1
+    assert seen_approve_metas[0]["headRefOid"] == pushed_sha
+    assert seen_approve_metas[0]["mergeStateStatus"] == "CLEAN"

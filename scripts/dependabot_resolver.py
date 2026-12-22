@@ -135,11 +135,11 @@ _PYTEST_LINE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"^(FAILED|ERROR|SKIPPED)\s+([^\s]+?\.py::\S+)")
 _TITLE_BUMP_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bumps?|updates?|upgrades?)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s,;]+)\s+to\s+([^\s,;]+)",
+    r"(?:bumps?|updates?|upgrades?)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s,;]+)\s+(?:to|->|→)\s+([^\s,;]+)",
     re.IGNORECASE,
 )
 _TITLE_BUMP_IN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bumps?|updates?|upgrades?)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+([^\s,;]+)",
+    r"(?:bumps?|updates?|upgrades?)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->|→)\s+([^\s,;]+)",
     re.IGNORECASE,
 )
 _BODY_BUMPS_RE: Final[re.Pattern[str]] = re.compile(
@@ -495,6 +495,11 @@ def _infer_ecosystem_from_files(changed_files: Sequence[str], title: str, body: 
     return "unknown"
 
 
+def _strip_py_extras(name: str) -> str:
+    """Strip PEP 508 extras suffix (e.g. 'datagrunt[pdf,rationalize]' -> 'datagrunt')."""
+    return re.sub(r"\s*\[[^\]]*\]", "", name).strip()
+
+
 def _normalize_py_pkg_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name.strip()).lower()
 
@@ -527,7 +532,7 @@ def _infer_ecosystem_from_repo(repo_dir: Path, package: str) -> str:
 
     pyproject = resolved_repo / "worker" / "pyproject.toml"
     if pyproject.is_file():
-        norm_pkg = _normalize_py_pkg_name(pkg)
+        norm_pkg = _normalize_py_pkg_name(_strip_py_extras(pkg))
         py_text = pyproject.read_text(encoding="utf-8", errors="replace")
         dep_specs: list[str] = []
         try:
@@ -1484,6 +1489,8 @@ def compare_before_after_snapshots(
     if before_py_set and not after_py_set:
         reasons.append("After-snapshot has zero passing Python tests whereas before-snapshot had passing tests")
 
+    if before.errors:
+        reasons.append(f"Before-snapshot recorded execution errors: {'; '.join(before.errors[:5])}")
     if after.errors:
         reasons.append(f"After-snapshot recorded execution errors: {'; '.join(after.errors[:5])}")
 
@@ -3049,13 +3056,16 @@ def _apply_deterministic_issue_update(
         return True, f"Updated gomod dependency {spec}"
 
     if update.ecosystem == "uv":
+        base_pkg = _strip_py_extras(pkg)
+        if not base_pkg or base_pkg.startswith("-"):
+            return False, f"Invalid dependency specification: {pkg!r}"
         worker_dir = wt_path / "worker"
         pyproject = worker_dir / "pyproject.toml"
         if not pyproject.is_file():
             return False, "Missing worker/pyproject.toml"
         if target:
             text = pyproject.read_text(encoding="utf-8")
-            pkg_pattern = "[-_.]".join(re.escape(part) for part in re.split(r"[-_.]+", pkg))
+            pkg_pattern = "[-_.]".join(re.escape(part) for part in re.split(r"[-_.]+", base_pkg))
             pattern = re.compile(
                 rf'(?P<prefix>(?P<quote>["\']){pkg_pattern}(?:\[[^\]]+\])?\s*)'
                 r"(?:>=|==|~=|>|<)\s*(?:(?!(?P=quote))[^,;])+"
@@ -3074,14 +3084,14 @@ def _apply_deterministic_issue_update(
             return False, "uv binary not found"
         uv_env = _clean_uv_env()
         rc_sync, _, err_sync = run_command(
-            [uv_bin, "sync", "--upgrade-package", pkg, "--extra", "dev"],
+            [uv_bin, "sync", "--upgrade-package", base_pkg, "--extra", "dev"],
             cwd=worker_dir,
             timeout=180.0,
             env=uv_env,
         )
         if rc_sync != 0:
-            return False, f"uv sync --upgrade-package {pkg} failed: {err_sync}"
-        return True, f"Updated uv dependency {pkg} -> {target or 'latest'}"
+            return False, f"uv sync --upgrade-package {base_pkg} failed: {err_sync}"
+        return True, f"Updated uv dependency {base_pkg} -> {target or 'latest'}"
 
     if update.ecosystem == "github-actions":
         if not target:
@@ -3227,8 +3237,9 @@ def _build_verify_and_push_issue_branch(
     use_ai: bool,
     gh_env: Mapping[str, str],
     force_push: bool = False,
-) -> tuple[ResolutionResult | None, str]:
+) -> tuple[ResolutionResult | None, str, str]:
     """Apply deterministic update on fresh origin/main, verify zero-loss, commit, and push branch."""
+    pushed_sha = ""
     with tempfile.TemporaryDirectory(prefix=f"dg-issue-{issue_number}-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         before_wt = tmp_path / "before"
@@ -3280,6 +3291,7 @@ def _build_verify_and_push_issue_branch(
                         details={"update": asdict(update)},
                     ),
                     "",
+                    "",
                 )
 
             changed_files = _get_worktree_changed_files(after_wt)
@@ -3307,6 +3319,7 @@ def _build_verify_and_push_issue_branch(
                         details={"update": asdict(update), "changed_files": []},
                     ),
                     "",
+                    "",
                 )
 
             contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
@@ -3314,7 +3327,7 @@ def _build_verify_and_push_issue_branch(
                 reason = f"Update touched disallowed paths for {update.ecosystem}: {', '.join(violations)}"
                 if not dry_run:
                     _post_issue_block(repo, issue_number, reason, gh_env=gh_env)
-                return ResolutionResult("issue", issue_number, "blocked", False, False, False, reason, {}), ""
+                return ResolutionResult("issue", issue_number, "blocked", False, False, False, reason, {}), "", ""
 
             before_snap, after_snap = _capture_before_after_snapshots(before_wt, after_wt, run_smoke=True)
             loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
@@ -3345,6 +3358,7 @@ def _build_verify_and_push_issue_branch(
                         details={"loss_report": asdict(loss_report), "breaking_report": asdict(breaking_report)},
                     ),
                     "",
+                    "",
                 )
 
             if dry_run:
@@ -3359,6 +3373,7 @@ def _build_verify_and_push_issue_branch(
                         summary=f"Dry-run verified fix for issue #{issue_number}: {apply_msg}",
                         details={"update": asdict(update), "changed_files": changed_files},
                     ),
+                    "",
                     "",
                 )
 
@@ -3413,6 +3428,8 @@ def _build_verify_and_push_issue_branch(
                 )
             if rc_push != 0:
                 raise RuntimeError(f"git push failed: {err_push}")
+            rc_head_sha, head_sha_out, _ = run_command(["git", "rev-parse", "HEAD"], cwd=after_wt)
+            pushed_sha = head_sha_out.strip() if rc_head_sha == 0 else ""
         finally:
             with _GIT_REPO_LOCK:
                 _remove_worktree(repo_dir, before_wt)
@@ -3429,7 +3446,7 @@ def _build_verify_and_push_issue_branch(
             breaking_report=breaking_report,
         )
     )
-    return None, pr_body
+    return None, pr_body, pushed_sha
 
 
 def _rebuild_and_retry_issue_pr_merge(
@@ -3457,7 +3474,7 @@ def _rebuild_and_retry_issue_pr_merge(
 
     for rebuild_num in range(1, max_rebuilds + 1):
         rebuilds_done = rebuild_num
-        early_result, rebuilt_pr_body = _build_verify_and_push_issue_branch(
+        early_result, rebuilt_pr_body, pushed_sha = _build_verify_and_push_issue_branch(
             repo,
             issue_number,
             repo_dir,
@@ -3485,6 +3502,38 @@ def _rebuild_and_retry_issue_pr_merge(
                 ],
                 gh_env=gh_env,
             )
+            if _FULL_SHA_RE.fullmatch(pushed_sha):
+                sync_deadline = time.monotonic() + 15.0
+                while isinstance(refreshed_meta, Mapping):
+                    cur_state = str(refreshed_meta.get("state", "")).strip().upper()
+                    cur_oid = str(refreshed_meta.get("headRefOid", "")).strip()
+                    cur_merge_state = str(refreshed_meta.get("mergeStateStatus", "")).strip().upper()
+                    if cur_state in ("MERGED", "CLOSED"):
+                        break
+                    if cur_oid == pushed_sha and cur_merge_state != "UNKNOWN":
+                        break
+                    now = time.monotonic()
+                    if now >= sync_deadline:
+                        break
+                    time.sleep(min(2.0, sync_deadline - now))
+                    try:
+                        polled_meta = _gh_json(
+                            [
+                                "pr",
+                                "view",
+                                str(pr_number),
+                                "--repo",
+                                repo,
+                                "--json",
+                                "state,mergeStateStatus,headRefName,headRefOid,labels",
+                            ],
+                            gh_env=gh_env,
+                        )
+                    except Exception:
+                        break
+                    if not isinstance(polled_meta, Mapping):
+                        break
+                    refreshed_meta = polled_meta
             approved, merged, approval_note, merge_err = _approve_and_merge_pr(
                 repo,
                 pr_number,
@@ -3822,7 +3871,7 @@ def _evaluate_and_resolve_single_issue(
         )
 
     branch_name = f"fix/dependabot-issue-{issue_number}"
-    early_result, pr_body = _build_verify_and_push_issue_branch(
+    early_result, pr_body, _pushed_sha = _build_verify_and_push_issue_branch(
         repo,
         issue_number,
         repo_dir,
