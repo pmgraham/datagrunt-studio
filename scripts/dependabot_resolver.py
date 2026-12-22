@@ -2241,6 +2241,29 @@ def _approve_and_merge_pr(
                         return dirty_result
                     return approved, False, approval_note, f"Failed to update BEHIND branch: {err_upd or out_upd}"
                 elif (
+                    "workflows" in upd_msg
+                    or ("workflow" in upd_msg and "permission" in upd_msg)
+                    or "refusing to allow" in upd_msg
+                ):
+                    if is_trusted_dependabot_pr(pr_meta, repo)[0] and head_oid:
+                        dirty_status, dirty_result = _handle_dirty_dependabot_pr(
+                            repo,
+                            pr_number,
+                            head_oid,
+                            approved=approved,
+                            approval_note=approval_note,
+                            start=start,
+                            attempt=attempt,
+                            max_attempts=max_attempts,
+                            max_total_seconds=max_total_seconds,
+                            gh_env=gh_env,
+                        )
+                        if dirty_status == "retry":
+                            continue
+                        assert dirty_result is not None
+                        return dirty_result
+                    return approved, False, approval_note, f"Failed to update BEHIND branch: {err_upd or out_upd}"
+                elif (
                     attempt < max_attempts
                     and (time.monotonic() - start) < max_total_seconds
                     and any(
@@ -2312,6 +2335,19 @@ def _approve_and_merge_pr(
         if not require_checks:
             allow_fail_dispatch = False
         if not ci_ok:
+            if (
+                did_update_branch
+                and ci_detail.startswith("Failing CI checks:")
+                and effective_head_branch
+                and attempt < max_attempts
+                and (time.monotonic() - start) < max_total_seconds
+            ):
+                oid_key = expected_head_oid or head_oid or effective_head_branch
+                if oid_key not in dispatched_missing_ci_oids:
+                    dispatched_missing_ci_oids.add(oid_key)
+                    force_ci_dispatch_next = True
+                    time.sleep(1.0)
+                    continue
             return approved, False, approval_note, ci_detail
 
         rc_rev, out_rev, err_rev = run_command(
@@ -3427,6 +3463,37 @@ def _build_verify_and_push_issue_branch(
                     env=gh_env,
                 )
             if rc_push != 0:
+                err_lower = (err_push or "").lower()
+                if "refusing to allow" in err_lower or ("workflow" in err_lower and "permission" in err_lower):
+                    err_detail = (err_push or "").strip() or "git push refused"
+                    diag_summary = (
+                        f"GITHUB_TOKEN lacks `workflows` permission to push changes to `.github/workflows/` "
+                        f"for issue #{issue_number}; human review/action is required ({err_detail})."
+                    )
+                    diag_comment = (
+                        f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n"
+                        f"- **Blocked**: `GITHUB_TOKEN` lacks `workflows` permission to push changes to "
+                        f"`.github/workflows/` for `{update.package}`.\n"
+                        "- **Action required**: Human review/action is required to apply or merge this "
+                        "workflow update.\n"
+                        f"- **Details**: `{err_detail}`"
+                    )
+                    if not dry_run:
+                        _post_issue_block(repo, issue_number, diag_comment, gh_env=gh_env)
+                    return (
+                        ResolutionResult(
+                            kind="issue",
+                            number=issue_number,
+                            action="blocked",
+                            approved=False,
+                            merged=False,
+                            closed=False,
+                            summary=diag_summary,
+                            details={"update": asdict(update), "changed_files": changed_files},
+                        ),
+                        "",
+                        "",
+                    )
                 raise RuntimeError(f"git push failed: {err_push}")
             rc_head_sha, head_sha_out, _ = run_command(["git", "rev-parse", "HEAD"], cwd=after_wt)
             pushed_sha = head_sha_out.strip() if rc_head_sha == 0 else ""
