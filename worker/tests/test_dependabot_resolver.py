@@ -5854,3 +5854,292 @@ def test_rebuild_and_retry_issue_pr_merge_waits_for_head_ref_oid_sync(
     assert len(seen_approve_metas) == 1
     assert seen_approve_metas[0]["headRefOid"] == pushed_sha
     assert seen_approve_metas[0]["mergeStateStatus"] == "CLEAN"
+
+
+def test_behind_update_branch_workflows_permission_falls_back_to_dependabot_rebase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    head_oid = "abababababababababababababababababababab"
+    dependabot_pr_meta = {
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "state": "OPEN",
+        "mergeStateStatus": "BEHIND",
+        "headRefName": "dependabot/github_actions/actions/checkout-5",
+        "headRefOid": head_oid,
+    }
+
+    calls: list[list[str]] = []
+
+    def fake_workflows_perm(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "update-branch"]:
+            return (
+                1,
+                "",
+                "GraphQL: refusing to allow a GitHub App to create or update workflow "
+                "`.github/workflows/ci.yml` without `workflows` permission (updatePullRequestBranch)",
+            )
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return 0, json.dumps([[]]), ""
+        if sub == ["pr", "comment"]:
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_workflows_perm)
+    res_dep = dr._approve_and_merge_pr(repo, 910, dependabot_pr_meta, "audit", gh_env={})
+    assert res_dep == (False, False, "Requested @dependabot rebase for merge conflict", "REBASED")
+    comment_calls = [c for c in calls if c[:4] == ["gh", "pr", "comment", "910"]]
+    assert len(comment_calls) == 1
+    assert comment_calls[0][-1] == f"@dependabot rebase\n\n<!-- dependabot-auto-resolve-rebase:{head_oid} -->"
+
+    # Non-Dependabot / issue-fix PR hitting workflow permission error returns Failed to update BEHIND branch
+    non_dep_pr_meta = {
+        "author": {"login": "github-actions[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "state": "OPEN",
+        "mergeStateStatus": "BEHIND",
+        "headRefName": "fix/dependabot-issue-911",
+        "headRefOid": head_oid,
+    }
+    calls.clear()
+
+    def fake_non_dep_workflows_perm(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        calls.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "update-branch"]:
+            return 1, "", "Cannot update workflow file due to missing workflow permission"
+        if sub == ["pr", "view"]:
+            return 0, json.dumps({"state": "OPEN"}), ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_non_dep_workflows_perm)
+    res_non_dep = dr._approve_and_merge_pr(repo, 911, non_dep_pr_meta, "audit", gh_env={})
+    assert res_non_dep == (
+        False,
+        False,
+        None,
+        "Failed to update BEHIND branch: Cannot update workflow file due to missing workflow permission",
+    )
+    assert not any(c[:3] == ["gh", "pr", "comment"] for c in calls)
+
+
+def test_approve_and_merge_pr_recovers_from_stale_failing_ci_after_behind_update_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    old_oid = "1111111111111111111111111111111111111111"
+    new_oid = "2222222222222222222222222222222222222222"
+    head_branch = "dependabot/go_modules/foo-1.0.2"
+
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock["now"] += sec
+
+    monkeypatch.setattr(dr.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dr.time, "sleep", fake_sleep)
+
+    real_wait = dr._wait_for_pr_checks_with_dispatch
+    observed_wait_calls: list[tuple[bool, bool, str]] = []
+
+    def spy_wait(
+        repo_arg,
+        pr_num_arg,
+        *,
+        gh_env,
+        expect_checks=False,
+        allow_fail_dispatch=True,
+        force_ci_dispatch=False,
+        head_oid="",
+        **kwargs,
+    ):
+        observed_wait_calls.append((expect_checks, force_ci_dispatch, head_oid))
+        return real_wait(
+            repo_arg,
+            pr_num_arg,
+            gh_env=gh_env,
+            expect_checks=expect_checks,
+            allow_fail_dispatch=allow_fail_dispatch,
+            force_ci_dispatch=force_ci_dispatch,
+            head_oid=head_oid,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(dr, "_wait_for_pr_checks_with_dispatch", spy_wait)
+
+    pr_meta = {
+        "state": "OPEN",
+        "mergeStateStatus": "BEHIND",
+        "headRefName": head_branch,
+        "headRefOid": old_oid,
+    }
+    saw_commands: list[list[str]] = []
+
+    def fake_stale_after_update(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        saw_commands.append(argv)
+        sub = argv[1:3]
+        if sub == ["pr", "update-branch"]:
+            return 0, "updated", ""
+        if sub == ["pr", "view"]:
+            if "--json" in argv and argv[argv.index("--json") + 1] == "headRefOid":
+                return 0, json.dumps({"headRefOid": new_oid}), ""
+            return (
+                0,
+                json.dumps(
+                    {
+                        "state": "OPEN",
+                        "mergeStateStatus": "CLEAN",
+                        "mergeable": "MERGEABLE",
+                        "headRefName": head_branch,
+                        "headRefOid": new_oid,
+                    }
+                ),
+                "",
+            )
+        if sub == ["pr", "checks"]:
+            # Stale failure from pre-update commit
+            return 0, json.dumps([{"name": "ci", "state": "FAILURE", "bucket": "fail"}]), ""
+        if sub == ["workflow", "run"]:
+            return 0, "", ""
+        if sub == ["run", "list"]:
+            if "--json" in argv and argv[argv.index("--json") + 1] == "databaseId":
+                return 0, json.dumps([{"databaseId": 800}]), ""
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 801,
+                            "headSha": new_oid,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "createdAt": "2026-12-22T14:00:00Z",
+                        },
+                        {
+                            "databaseId": 800,
+                            "headSha": old_oid,
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "createdAt": "2026-12-22T13:50:00Z",
+                        },
+                    ]
+                ),
+                "",
+            )
+        if sub == ["pr", "review"]:
+            return 0, "approved", ""
+        if sub == ["pr", "merge"]:
+            return 0, "merged", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_stale_after_update)
+    res = dr._approve_and_merge_pr(repo, 920, pr_meta, "audit", gh_env={}, expect_checks=False)
+    assert res == (True, True, None, None)
+    assert observed_wait_calls == [(True, False, new_oid), (True, True, new_oid)]
+    assert 1.0 in sleeps
+    assert [
+        "gh",
+        "workflow",
+        "run",
+        "ci.yml",
+        "--repo",
+        repo,
+        "--ref",
+        head_branch,
+    ] in saw_commands
+
+
+def test_issue_push_workflows_permission_blocks_gracefully(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = "pmgraham/datagrunt-studio"
+    update = dr.DependencyUpdate("actions/checkout", "v4", "v5", "github-actions", "major")
+    gh_calls: list[list[str]] = []
+    push_error = (
+        "! [remote rejected] fix/dependabot-issue-950 -> fix/dependabot-issue-950 "
+        "(refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` "
+        "without `workflows` permission)"
+    )
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        dr, "_apply_deterministic_issue_update", lambda *_a, **_kw: (True, "Updated actions/checkout to v5")
+    )
+    monkeypatch.setattr(dr, "_get_worktree_changed_files", lambda _wt: [".github/workflows/ci.yml"])
+    monkeypatch.setattr(dr, "capture_snapshot", lambda _wt, label, run_smoke=True: _make_snapshot(label=label))
+    monkeypatch.setattr(
+        dr,
+        "detect_breaking_changes",
+        lambda *_a, **_kw: dr.BreakingChangeReport(False, "high", (), (), False, None),
+    )
+
+    def fake_cmd(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[:4] == ["git", "push", "-u", "origin"]:
+                return 1, "", push_error
+            if argv[:4] == ["git", "push", "origin", "--delete"]:
+                return 1, "", "remote ref does not exist"
+            return 0, "", ""
+        gh_calls.append(argv)
+        if argv[1:3] in (["issue", "comment"], ["issue", "edit"], ["label", "create"]):
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_cmd)
+
+    early_res, pr_body, pushed_sha = dr._build_verify_and_push_issue_branch(
+        repo,
+        950,
+        tmp_path,
+        "fix/dependabot-issue-950",
+        update,
+        "Bump actions/checkout from v4 to v5",
+        dry_run=False,
+        use_ai=False,
+        gh_env={},
+        force_push=False,
+    )
+    assert early_res is not None
+    assert early_res.kind == "issue"
+    assert early_res.number == 950
+    assert early_res.action == "blocked"
+    assert early_res.approved is False
+    assert early_res.merged is False
+    assert early_res.closed is False
+    assert "workflows" in early_res.summary.lower()
+    assert early_res.details["changed_files"] == [".github/workflows/ci.yml"]
+    assert pr_body == ""
+    assert pushed_sha == ""
+    comment_calls = [c for c in gh_calls if c[:4] == ["gh", "issue", "comment", "950"]]
+    assert len(comment_calls) == 1
+    assert "workflows" in comment_calls[0][-1].lower()
+    assert any(c[:4] == ["gh", "issue", "edit", "950"] and "--add-label" in c for c in gh_calls)
+
+    # Non-workflow push failure still raises RuntimeError
+    push_error = "fatal: could not read from remote repository"
+    gh_calls.clear()
+    with pytest.raises(RuntimeError, match="git push failed: fatal: could not read from remote repository"):
+        dr._build_verify_and_push_issue_branch(
+            repo,
+            950,
+            tmp_path,
+            "fix/dependabot-issue-950",
+            update,
+            "Bump actions/checkout from v4 to v5",
+            dry_run=False,
+            use_ai=False,
+            gh_env={},
+            force_push=False,
+        )
