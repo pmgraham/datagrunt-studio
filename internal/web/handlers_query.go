@@ -124,6 +124,7 @@ func (s *Server) executeAndRenderSQL(w http.ResponseWriter, r *http.Request, sql
 	statusMsg := ""
 	activeID := ""
 	if qRes.Materialized != nil {
+		s.syncNotebooksIfEnabled(ctx)
 		activeID = qRes.Materialized.ID
 		statusMsg = fmt.Sprintf("Saved as %s", qRes.Materialized.ShortTable)
 		s.setToastTrigger(w, statusMsg, "info", nil)

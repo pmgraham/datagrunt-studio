@@ -73,6 +73,13 @@ func (s *Server) syncNotebooksBestEffort(ctx context.Context) []worker.SyncedDat
 	return resp.Datasets
 }
 
+func (s *Server) syncNotebooksIfEnabled(ctx context.Context) {
+	if !s.marimoAvailable() {
+		return
+	}
+	s.syncNotebooksBestEffort(ctx)
+}
+
 func (s *Server) ensureNotebooksDir() (string, error) {
 	dir := s.cfg.NotebooksDir
 	if dir == "" {
