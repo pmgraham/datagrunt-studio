@@ -66,6 +66,11 @@ func TestStoreSetReadMaskDeleteAndPermissions(t *testing.T) {
 }
 
 func TestStoreRejectsInjectionSymlinkAndRemoteHTTPOllama(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OLLAMA_HOST", "")
+
 	dir := t.TempDir()
 	store := NewStore(dir)
 

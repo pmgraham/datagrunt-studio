@@ -1722,6 +1722,76 @@ def test_capture_snapshot_strips_virtual_env(tmp_path: Path, monkeypatch: pytest
         assert "VIRTUAL_ENV" not in env, f"VIRTUAL_ENV leaked into {argv}"
 
 
+def test_capture_snapshot_strips_credentials_and_provider_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stripped_env = {
+        "GEMINI_API_KEY": "AIza-secret",
+        "ANTHROPIC_API_KEY": "sk-ant-secret",
+        "OPENAI_API_KEY": "sk-openai-secret",
+        "OLLAMA_HOST": "http://127.0.0.1:11434",
+        "USE_VERTEX": "true",
+        "GCP_PROJECT": "secret-project",
+        "GCP_LOCATION": "us-central1",
+        "GOOGLE_API_KEY": "google-secret",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sa.json",
+        "GITHUB_TOKEN": "ghp_secret",
+        "GH_TOKEN": "gho_secret",
+        "SITE_TOKEN": "ghs_secret",
+        "SITE_APP_PRIVATE_KEY": "-----BEGIN PRIVATE KEY-----",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic secret",
+        "VIRTUAL_ENV": "/leaked/parent/.venv",
+    }
+    for key, val in stripped_env.items():
+        monkeypatch.setenv(key, val)
+
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    (worker_dir / "pyproject.toml").write_text('[project]\nname = "w"\n', encoding="utf-8")
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "smoke.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(dr.shutil, "which", lambda name: f"/usr/bin/{name}")
+    seen_envs: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        seen_envs.append((argv, dict(env) if env is not None else None))
+        if argv[:2] == ["git", "rev-parse"]:
+            return 0, "deadbeef", ""
+        if argv[:3] == ["/usr/bin/uv", "sync", "--extra"]:
+            venv_bin = worker_dir / ".venv" / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            (venv_bin / "pytest").write_text("#!/bin/sh\n", encoding="utf-8")
+            (venv_bin / "ruff").write_text("#!/bin/sh\n", encoding="utf-8")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+    snap = dr.capture_snapshot(tmp_path, "before", run_smoke=True)
+    assert snap.go_vet_ok is True
+    assert snap.ruff_ok is True
+    assert snap.smoke_ok is True
+
+    observed_cmds = [argv for argv, _ in seen_envs]
+    assert any(c[:3] == ["/usr/bin/uv", "sync", "--extra"] for c in observed_cmds)
+    assert any(c[:2] == ["/usr/bin/go", "vet"] for c in observed_cmds)
+    assert any(c[:2] == ["/usr/bin/go", "test"] for c in observed_cmds)
+    assert any(c[0].endswith("/pytest") for c in observed_cmds)
+    assert any(c[0].endswith("/ruff") and c[1] == "check" for c in observed_cmds)
+    assert any(c[0].endswith("/ruff") and c[1] == "format" for c in observed_cmds)
+    assert any(c[:2] == ["/usr/bin/go", "build"] for c in observed_cmds)
+    assert any(c[0].endswith("/smoke.sh") for c in observed_cmds)
+
+    for argv, env in seen_envs:
+        assert env is not None, f"Expected explicit clean env for {argv}"
+        for key in stripped_env:
+            assert key not in env, f"{key} leaked into {argv}"
+
+    assert dr._has_ai_credentials() is True
+    for key, val in stripped_env.items():
+        assert os.environ.get(key) == val, f"{key} was mutated in os.environ"
+
+
 # ---------------------------------------------------------------------------
 # 8. Zero-touch auto-merge & parallel snapshot improvements
 # ---------------------------------------------------------------------------
