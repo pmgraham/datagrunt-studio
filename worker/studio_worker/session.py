@@ -33,6 +33,7 @@ class StudioSession:
         self._registry = SessionRegistry(self._engine, metadata_path=self.db_dir / "registry.json")
         self.pdfs = PDFRegistry()
         self._seeded = False
+        self.last_synced_version: int | None = None
 
     def ensure_seeded(self) -> None:
         if not self._seeded:
@@ -58,6 +59,7 @@ class StudioSession:
 
     def seed(self) -> None:
         self._seeded = True
+        self.last_synced_version = None
         self.pdfs.clear()
         self._registry.reset()
         seed_dir: Path = self.settings.seed_dir
