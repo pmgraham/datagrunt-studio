@@ -39,6 +39,9 @@
       const secondaryKey = document.getElementById("rat-key-2");
       if (secondaryKey) secondaryKey.value = "";
     }
+    if (elt && elt.id === "notebook-create-form" && evt.detail && evt.detail.successful) {
+      elt.reset();
+    }
   });
 
   // Two-state dark-mode toggle following modern-web-guidance (dark-mode-toggle).
@@ -129,28 +132,130 @@
     if (importDialog && importDialog.open) importDialog.close();
   });
 
-  // Marimo notebooks shell toggling and lazy iframe loading (same-origin guard).
-  function showNotebooksShell(url, forceReload, navigate) {
+  // Marimo notebooks shell toggling, lazy iframe loading, and zero-new-tab navigation.
+  function extractSameOriginNotebookPath(rawUrl, baseHref) {
+    try {
+      const parsed = new URL(rawUrl, baseHref || window.location.href);
+      if (parsed.origin !== window.location.origin) return null;
+      if (parsed.pathname === "/notebooks" || parsed.pathname.startsWith("/notebooks/")) {
+        return parsed.pathname + parsed.search + parsed.hash;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function notebookFilenameFromUrl(url) {
+    try {
+      const parsed = new URL(url, window.location.href);
+      return parsed.searchParams.get("file") || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function syncMarimoHeader(url, filename) {
+    const popout = document.getElementById("marimo-popout");
+    const activeName = document.getElementById("marimo-active-name");
+    if (popout && url) {
+      popout.setAttribute("href", url);
+    }
+    if (activeName) {
+      const display = filename || notebookFilenameFromUrl(url || "");
+      activeName.textContent = display || "Marimo Notebooks";
+    }
+  }
+
+  function navigateMarimoFrame(frame, nextPath) {
+    if (!frame || !nextPath) return;
+    frame.dataset.loadedUrl = nextPath;
+    syncMarimoHeader(nextPath, "");
+    frame.setAttribute("src", nextPath);
+  }
+
+  function attachMarimoFrameInterceptors(frame) {
+    if (!frame) return;
+    try {
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      if (!win || !doc) return;
+
+      const currentPath = extractSameOriginNotebookPath(win.location.href, window.location.href);
+      if (currentPath) {
+        frame.dataset.loadedUrl = currentPath;
+        syncMarimoHeader(currentPath, "");
+      }
+
+      if (!win.__studioOpenPatched && typeof win.open === "function") {
+        const origOpen = win.open.bind(win);
+        win.open = function (rawUrl, target, features) {
+          const nextPath = extractSameOriginNotebookPath(rawUrl, doc.baseURI || win.location.href);
+          if (nextPath) {
+            navigateMarimoFrame(frame, nextPath);
+            return win;
+          }
+          return origOpen(rawUrl, target, features);
+        };
+        win.__studioOpenPatched = true;
+      }
+
+      if (!doc.__studioClickPatched) {
+        doc.addEventListener(
+          "click",
+          (evt) => {
+            const anchor = evt.target && evt.target.closest ? evt.target.closest("a[href]") : null;
+            if (!anchor) return;
+            const targetAttr = (anchor.getAttribute("target") || "").trim().toLowerCase();
+            if (!targetAttr || targetAttr === "_self") return;
+            const nextPath = extractSameOriginNotebookPath(anchor.href, doc.baseURI || win.location.href);
+            if (nextPath) {
+              evt.preventDefault();
+              evt.stopPropagation();
+              navigateMarimoFrame(frame, nextPath);
+            }
+          },
+          true
+        );
+        doc.__studioClickPatched = true;
+      }
+    } catch (_) {
+      // Ignore transient about:blank or cross-origin frames safely.
+    }
+  }
+
+  const marimoFrameInit = document.getElementById("marimo-frame");
+  if (marimoFrameInit) {
+    marimoFrameInit.addEventListener("load", () => attachMarimoFrameInterceptors(marimoFrameInit));
+  }
+
+  function showNotebooksShell(url, forceReload, navigate, filename) {
     const main = document.getElementById("workspace-main");
     const shell = document.getElementById("notebooks-shell");
     if (!shell) return;
     const frame = document.getElementById("marimo-frame");
-    const popout = document.getElementById("marimo-popout");
     if (main) main.hidden = true;
     shell.hidden = false;
-    if (typeof url === "string" && url.startsWith("/notebooks/")) {
-      const shouldLoad =
-        forceReload ||
-        !frame ||
-        !frame.dataset.loadedUrl ||
-        (navigate && frame.dataset.loadedUrl !== url);
-      if (frame && shouldLoad) {
-        if (popout) popout.setAttribute("href", url);
-        frame.dataset.loadedUrl = url;
-        frame.setAttribute("src", url);
-      } else if (popout && frame && frame.dataset.loadedUrl) {
-        popout.setAttribute("href", frame.dataset.loadedUrl);
-      }
+
+    let targetUrl = typeof url === "string" && url.startsWith("/notebooks/") ? url : "";
+    if (forceReload && !targetUrl) {
+      targetUrl = (frame && frame.dataset.loadedUrl) || "/notebooks/";
+    }
+    if (!targetUrl) {
+      targetUrl = "/notebooks/";
+    }
+
+    const shouldLoad =
+      forceReload ||
+      !frame ||
+      !frame.dataset.loadedUrl ||
+      (navigate && frame.dataset.loadedUrl !== targetUrl);
+    if (frame && shouldLoad) {
+      frame.dataset.loadedUrl = targetUrl;
+      syncMarimoHeader(targetUrl, filename || "");
+      frame.setAttribute("src", targetUrl);
+    } else if (frame && frame.dataset.loadedUrl) {
+      syncMarimoHeader(frame.dataset.loadedUrl, "");
     }
   }
 
@@ -163,11 +268,13 @@
 
   document.addEventListener("studio:show-notebooks", (evt) => {
     const detail = evt.detail || {};
-    showNotebooksShell(detail.url || "/notebooks/", false, Boolean(detail.navigate));
+    showNotebooksShell(detail.url || "/notebooks/", false, Boolean(detail.navigate), detail.filename || "");
   });
 
   document.addEventListener("studio:reload-notebooks", (evt) => {
-    showNotebooksShell((evt.detail && evt.detail.url) || "/notebooks/", true, true);
+    const detail = evt.detail || {};
+    const reloadUrl = detail.keepCurrent ? "" : (detail.url || "/notebooks/");
+    showNotebooksShell(reloadUrl, true, true, detail.filename || "");
   });
 
   document.addEventListener("studio:hide-notebooks", () => {
@@ -217,6 +324,11 @@
       const text = el ? (el.value !== undefined ? el.value : el.textContent) : "";
       if (text && navigator.clipboard) {
         navigator.clipboard.writeText(text).then(() => showToast("Copied to clipboard", "info"));
+      }
+    } else if (action === "copy-text") {
+      const text = btn.dataset.copy || "";
+      if (text && navigator.clipboard) {
+        navigator.clipboard.writeText(text).then(() => showToast("Copied SQL snippet", "info"));
       }
     } else if (action === "add-clean-step") {
       const list = document.getElementById("clean-steps-list");

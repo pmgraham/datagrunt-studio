@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"log/slog"
@@ -1236,7 +1237,7 @@ func TestNotebooksWorkspaceSyncOpenRestartAndProxy(t *testing.T) {
 	}
 	csrfCookie := homeRec.Result().Cookies()[0]
 
-	// 2. GET /workspace/notebooks seeds welcome_studio.py, starts marimo, emits studio:show-notebooks.
+	// 2. GET /workspace/notebooks seeds welcome_studio.py, starts marimo, emits studio:show-notebooks pointing to welcome_studio.py + OOB rail.
 	nbRec := httptest.NewRecorder()
 	nbReq := httptest.NewRequest(http.MethodGet, testOrigin+"/workspace/notebooks", nil)
 	nbReq.AddCookie(csrfCookie)
@@ -1247,14 +1248,17 @@ func TestNotebooksWorkspaceSyncOpenRestartAndProxy(t *testing.T) {
 	if fm.started != 1 {
 		t.Fatalf("expected EnsureStarted called once, got %d", fm.started)
 	}
-	if trig := nbRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:show-notebooks") {
-		t.Fatalf("expected studio:show-notebooks trigger, got %q", trig)
+	if trig := nbRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:show-notebooks") || !strings.Contains(trig, "/notebooks/?file=welcome_studio.py") || !strings.Contains(trig, `"navigate":false`) {
+		t.Fatalf("expected studio:show-notebooks trigger with welcome_studio.py and navigate:false, got %q", trig)
+	}
+	if body := nbRec.Body.String(); !strings.Contains(body, `id="notebooks-rail"`) || !strings.Contains(body, "welcome_studio.py") {
+		t.Fatalf("expected OOB #notebooks-rail containing welcome_studio.py, got: %s", body)
 	}
 	if _, err := os.Stat(filepath.Join(notebooksDir, "welcome_studio.py")); err != nil {
 		t.Fatalf("expected welcome_studio.py seeded: %v", err)
 	}
 
-	// 3. POST /notebooks-control/sync-datasets enforces CSRF.
+	// 3. POST /notebooks-control/sync-datasets enforces CSRF and refreshes OOB rail.
 	noCSRF := httptest.NewRecorder()
 	srv.ServeHTTP(noCSRF, httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/sync-datasets", nil))
 	if noCSRF.Code != http.StatusForbidden {
@@ -1271,6 +1275,9 @@ func TestNotebooksWorkspaceSyncOpenRestartAndProxy(t *testing.T) {
 	if trig := syncRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "Synced 1 table") {
 		t.Fatalf("expected sync toast trigger, got %q", trig)
 	}
+	if body := syncRec.Body.String(); !strings.Contains(body, `id="notebooks-rail"`) || !strings.Contains(body, "imported.raw_sales_data") {
+		t.Fatalf("expected OOB #notebooks-rail with synced table, got: %s", body)
+	}
 
 	// 4. POST /notebooks-control/open-sql writes a studio_query_*.py notebook and triggers URL with ?file=.
 	form := url.Values{"sql": {"SELECT * FROM imported.raw_sales_data"}}
@@ -1283,15 +1290,18 @@ func TestNotebooksWorkspaceSyncOpenRestartAndProxy(t *testing.T) {
 	if openRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on open-sql, got %d", openRec.Code)
 	}
-	if trig := openRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "/notebooks/?file=studio_query_") {
-		t.Fatalf("expected studio_query_ URL trigger, got %q", trig)
+	if trig := openRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "/notebooks/?file=studio_query_") || !strings.Contains(trig, `"navigate":true`) {
+		t.Fatalf("expected studio_query_ URL trigger with navigate:true, got %q", trig)
+	}
+	if body := openRec.Body.String(); !strings.Contains(body, `id="notebooks-rail"`) {
+		t.Fatalf("expected OOB #notebooks-rail in open-sql response")
 	}
 	matches, _ := filepath.Glob(filepath.Join(notebooksDir, "studio_query_*.py"))
 	if len(matches) != 1 {
 		t.Fatalf("expected 1 studio_query_*.py file, got %v", matches)
 	}
 
-	// 5. POST /notebooks-control/restart restarts marimo and emits reload trigger.
+	// 5. POST /notebooks-control/restart restarts marimo and emits reload trigger with keepCurrent:true.
 	restartReq := httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/restart", nil)
 	restartReq.AddCookie(csrfCookie)
 	restartReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
@@ -1300,8 +1310,8 @@ func TestNotebooksWorkspaceSyncOpenRestartAndProxy(t *testing.T) {
 	if restartRec.Code != http.StatusOK || fm.restarted != 1 {
 		t.Fatalf("restart failed: code=%d restarted=%d", restartRec.Code, fm.restarted)
 	}
-	if trig := restartRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:reload-notebooks") {
-		t.Fatalf("expected studio:reload-notebooks trigger, got %q", trig)
+	if trig := restartRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:reload-notebooks") || !strings.Contains(trig, `"keepCurrent":true`) {
+		t.Fatalf("expected studio:reload-notebooks keepCurrent trigger, got %q", trig)
 	}
 
 	// 6. /notebooks redirects to /notebooks/, and /notebooks/ delegates to marimo proxy handler.
@@ -1329,5 +1339,151 @@ func TestNotebooksWorkspaceSyncOpenRestartAndProxy(t *testing.T) {
 	}
 	if trig := tabRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "studio:hide-notebooks") {
 		t.Fatalf("expected studio:hide-notebooks trigger, got %q", trig)
+	}
+}
+
+func TestNotebooksCreateSelectDeleteAndValidation(t *testing.T) {
+	notebooksDir := t.TempDir()
+	_ = os.Chmod(notebooksDir, 0o700)
+	dataDir := t.TempDir()
+	_ = os.Chmod(dataDir, 0o700)
+
+	fw := &fakeWorker{
+		datasets: []worker.Dataset{{
+			ID:         "ds1",
+			Name:       "raw_sales_data.csv",
+			SourceType: "csv",
+			Table:      "session.imported.raw_sales_data",
+			ShortTable: "imported.raw_sales_data",
+			Columns:    []worker.Column{{Name: "id", Type: "INTEGER"}},
+			RowCount:   10,
+			SchemaName: "imported",
+		}},
+	}
+	fm := &fakeMarimo{}
+	cfg := config.Config{
+		Host:                 "127.0.0.1",
+		Port:                 3000,
+		DataDir:              dataDir,
+		NotebooksDir:         notebooksDir,
+		MarimoEnabled:        true,
+		MarimoStartupTimeout: 5 * time.Second,
+		MaxUploadBytes:       10 * 1024 * 1024,
+		QueryTimeout:         5 * time.Second,
+		IngestTimeout:        10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)), web.WithMarimo(fm))
+
+	homeRec := httptest.NewRecorder()
+	srv.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+	csrfCookie := homeRec.Result().Cookies()[0]
+
+	// 1. POST /notebooks-control/create requires CSRF.
+	noCSRF := httptest.NewRecorder()
+	srv.ServeHTTP(noCSRF, httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/create", strings.NewReader("name=a")))
+	if noCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on create, got %d", noCSRF.Code)
+	}
+
+	// 2. Create a notebook with unsanitized spacing/no extension -> sanitized to demo_analysis.py (0600).
+	createForm := url.Values{"name": {"demo analysis"}}
+	createReq := httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/create", strings.NewReader(createForm.Encode()))
+	createReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	createReq.AddCookie(csrfCookie)
+	createReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on create, got %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	if trig := createRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "/notebooks/?file=demo_analysis.py") || !strings.Contains(trig, `"navigate":true`) {
+		t.Fatalf("unexpected create HX-Trigger: %q", trig)
+	}
+	if body := createRec.Body.String(); !strings.Contains(body, `id="notebooks-rail"`) || !strings.Contains(body, "demo_analysis.py") {
+		t.Fatalf("expected OOB rail with demo_analysis.py")
+	}
+	createdPath := filepath.Join(notebooksDir, "demo_analysis.py")
+	info, err := os.Stat(createdPath)
+	if err != nil {
+		t.Fatalf("expected created notebook at %s: %v", createdPath, err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("expected 0600 mode, got %o", mode)
+	}
+
+	// 3. Duplicate create returns 409 Conflict.
+	dupReq := httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/create", strings.NewReader(url.Values{"name": {"demo_analysis.py"}}.Encode()))
+	dupReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	dupReq.AddCookie(csrfCookie)
+	dupReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	dupRec := httptest.NewRecorder()
+	srv.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate create, got %d", dupRec.Code)
+	}
+
+	// 4. Create a second notebook so delete switches active file to it.
+	create2Req := httptest.NewRequest(http.MethodPost, testOrigin+"/notebooks-control/create", strings.NewReader(url.Values{"name": {"second.py"}}.Encode()))
+	create2Req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	create2Req.AddCookie(csrfCookie)
+	create2Req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	create2Rec := httptest.NewRecorder()
+	srv.ServeHTTP(create2Rec, create2Req)
+	if create2Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on second create, got %d", create2Rec.Code)
+	}
+
+	// 5. Select validation: traversal/hidden/slashes -> 400, missing -> 404, valid -> 200.
+	for _, bad := range []string{"../etc/passwd", "foo/bar.py", ".hidden.py", "bad"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks-control/select?file="+url.QueryEscape(bad), nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid select %q, got %d", bad, rec.Code)
+		}
+	}
+	missRec := httptest.NewRecorder()
+	srv.ServeHTTP(missRec, httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks-control/select?file=missing.py", nil))
+	if missRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing notebook, got %d", missRec.Code)
+	}
+	selRec := httptest.NewRecorder()
+	srv.ServeHTTP(selRec, httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks-control/select?file=demo_analysis.py", nil))
+	if selRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid select, got %d", selRec.Code)
+	}
+	if trig := selRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "/notebooks/?file=demo_analysis.py") || !strings.Contains(trig, `"navigate":true`) {
+		t.Fatalf("unexpected select HX-Trigger: %q", trig)
+	}
+
+	// 6. DELETE requires CSRF, rejects invalid names, deletes valid file and switches active notebook.
+	delNoCSRF := httptest.NewRecorder()
+	srv.ServeHTTP(delNoCSRF, httptest.NewRequest(http.MethodDelete, testOrigin+"/notebooks-control/files/demo_analysis.py", nil))
+	if delNoCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on delete, got %d", delNoCSRF.Code)
+	}
+	delBadReq := httptest.NewRequest(http.MethodDelete, testOrigin+"/notebooks-control/files/.hidden.py", nil)
+	delBadReq.AddCookie(csrfCookie)
+	delBadReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	delBadRec := httptest.NewRecorder()
+	srv.ServeHTTP(delBadRec, delBadReq)
+	if delBadRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid delete name, got %d", delBadRec.Code)
+	}
+	delReq := httptest.NewRequest(http.MethodDelete, testOrigin+"/notebooks-control/files/demo_analysis.py", nil)
+	delReq.AddCookie(csrfCookie)
+	delReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on delete, got %d", delRec.Code)
+	}
+	if _, err := os.Stat(createdPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected demo_analysis.py deleted, err=%v", err)
+	}
+	if trig := delRec.Header().Get("HX-Trigger"); !strings.Contains(trig, "/notebooks/?file=second.py") || !strings.Contains(trig, `"navigate":true`) {
+		t.Fatalf("expected delete to switch active notebook to second.py, got %q", trig)
+	}
+	if body := delRec.Body.String(); !strings.Contains(body, `id="notebooks-rail"`) || !strings.Contains(body, "second.py") {
+		t.Fatalf("expected OOB rail with remaining second.py")
 	}
 }

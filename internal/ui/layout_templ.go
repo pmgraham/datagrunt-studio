@@ -131,12 +131,40 @@ func StudioPage(vm PageVM) templ.Component {
 			}
 		}
 		if vm.MarimoEnabled {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "<section id=\"notebooks-shell\" hidden aria-label=\"Marimo Notebooks\" class=\"h-[calc(100dvh-2.75rem)] flex flex-col min-w-0 overflow-hidden bg-canvas\"><div class=\"py-1.5 px-3.5 shrink-0 bg-panel border-b border-subtle flex items-center justify-between gap-2\"><div class=\"flex items-center gap-2 min-w-0\"><span class=\"w-1.5 h-1.5 rounded-full bg-emerald-500\" aria-hidden=\"true\"></span> <span class=\"text-xs font-medium text-ink truncate\">Marimo Notebooks</span> <span class=\"hidden sm:inline text-[11px] text-ink-muted\">Tables synced to <span class=\"font-mono-code\">_studio_data/</span></span></div><div class=\"flex items-center gap-1.5 shrink-0\"><button type=\"button\" hx-post=\"/notebooks-control/sync-datasets\" hx-swap=\"none\" class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer\" title=\"Export current DuckDB tables as Parquet snapshots under notebooks/_studio_data/\">Sync Tables</button> <button type=\"button\" hx-post=\"/notebooks-control/restart\" hx-swap=\"none\" class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer\" title=\"Restart the managed marimo notebook server\">Restart</button> <a id=\"marimo-popout\" href=\"/notebooks/\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors\">Open in New Tab</a></div></div><iframe id=\"marimo-frame\" title=\"Marimo Notebooks\" class=\"flex-1 w-full min-h-0 border-0 bg-canvas\" allow=\"clipboard-read; clipboard-write; microphone\" allowfullscreen></iframe></section>")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 10, "<section id=\"notebooks-shell\" hidden aria-label=\"Marimo Notebooks\" class=\"h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden bg-canvas\">")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = NotebooksRail(vm.Notebooks, false).Render(ctx, templ_7745c5c3_Buffer)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, "<div class=\"flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas\"><div class=\"py-1.5 px-3.5 shrink-0 bg-panel border-b border-subtle flex items-center justify-between gap-2\"><div class=\"flex items-center gap-2 min-w-0\"><span class=\"w-1.5 h-1.5 rounded-full bg-emerald-500\" aria-hidden=\"true\"></span> <span id=\"marimo-active-name\" class=\"text-xs font-medium font-mono-code text-ink truncate\">")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			if vm.Notebooks.ActiveFile != "" {
+				var templ_7745c5c3_Var7 string
+				templ_7745c5c3_Var7, templ_7745c5c3_Err = templ.JoinStringErrs(vm.Notebooks.ActiveFile)
+				if templ_7745c5c3_Err != nil {
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 105, Col: 35}
+				}
+				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var7))
+				if templ_7745c5c3_Err != nil {
+					return templ_7745c5c3_Err
+				}
+			} else {
+				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, "Marimo Notebooks")
+				if templ_7745c5c3_Err != nil {
+					return templ_7745c5c3_Err
+				}
+			}
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, "</span> <span class=\"hidden sm:inline text-[11px] text-ink-muted\">· DuckDB tables ready in <span class=\"font-mono-code\">con</span></span></div><div class=\"flex items-center gap-1.5 shrink-0\"><button type=\"button\" hx-post=\"/notebooks-control/restart\" hx-swap=\"none\" class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer\" title=\"Restart the managed marimo notebook server\">Restart</button> <a id=\"marimo-popout\" href=\"/notebooks/\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors\" title=\"Open current notebook in a separate browser tab\">Pop Out</a></div></div><iframe id=\"marimo-frame\" title=\"Marimo Notebooks\" class=\"flex-1 w-full min-h-0 border-0 bg-canvas\" allow=\"clipboard-read; clipboard-write; microphone\" allowfullscreen></iframe></div></section>")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 11, "<dialog id=\"import-dialog\" class=\"studio-dialog\" closedby=\"any\" aria-labelledby=\"import-dialog-title\"><div class=\"flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated\"><div><h2 id=\"import-dialog-title\" class=\"text-sm font-semibold text-ink\">Import Tabular Files</h2><p class=\"text-[11px] text-ink-secondary\">CSV, TSV, Excel (.xlsx/.xls), or Parquet — loaded losslessly by Datagrunt</p></div><button type=\"button\" data-action=\"close-import\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close import dialog\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div><div id=\"import-dialog-body\" class=\"p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "<dialog id=\"import-dialog\" class=\"studio-dialog\" closedby=\"any\" aria-labelledby=\"import-dialog-title\"><div class=\"flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated\"><div><h2 id=\"import-dialog-title\" class=\"text-sm font-semibold text-ink\">Import Tabular Files</h2><p class=\"text-[11px] text-ink-secondary\">CSV, TSV, Excel (.xlsx/.xls), or Parquet — loaded losslessly by Datagrunt</p></div><button type=\"button\" data-action=\"close-import\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close import dialog\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div><div id=\"import-dialog-body\" class=\"p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -144,7 +172,7 @@ func StudioPage(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 12, "</div></dialog> <dialog id=\"keys-dialog\" class=\"studio-dialog max-w-xl w-[min(94vw,38rem)]\" closedby=\"any\" aria-labelledby=\"keys-dialog-title\"><div class=\"flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated\"><div><h2 id=\"keys-dialog-title\" class=\"text-sm font-semibold text-ink\">AI Provider API Keys</h2><p class=\"text-[11px] text-ink-secondary\">Configure credentials for PDF Schema Rationalization (stored outside Git, mode 0600)</p></div><button type=\"button\" data-action=\"close-keys\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close API keys dialog\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div><div id=\"keys-dialog-body\" class=\"p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll\"><div class=\"text-xs text-ink-muted py-4 text-center\">Loading provider status...</div></div></dialog><div id=\"toast-stack\" class=\"fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none\" aria-live=\"polite\"></div><dialog id=\"pdf-image-lightbox\" class=\"studio-dialog max-w-5xl w-[min(92vw,68rem)]\" closedby=\"any\" aria-labelledby=\"lightbox-title\"><div class=\"flex items-center justify-between px-4 py-2.5 border-b border-subtle bg-elevated gap-3\"><h2 id=\"lightbox-title\" class=\"text-xs font-semibold text-ink font-mono-code truncate\">Image Preview</h2><div class=\"flex items-center gap-2 shrink-0\"><a id=\"lightbox-download\" href=\"#\" download class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors\">Download PNG</a> <button type=\"button\" data-action=\"close-lightbox\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close image preview\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div></div><div class=\"p-4 bg-canvas flex items-center justify-center max-h-[calc(100dvh-7rem)] overflow-auto studio-scroll\"><img id=\"lightbox-img\" src=\"\" alt=\"\" class=\"max-w-full max-h-[calc(100dvh-9rem)] w-auto rounded border border-subtle shadow-lg bg-white\"></div></dialog></body></html>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "</div></dialog> <dialog id=\"keys-dialog\" class=\"studio-dialog max-w-xl w-[min(94vw,38rem)]\" closedby=\"any\" aria-labelledby=\"keys-dialog-title\"><div class=\"flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated\"><div><h2 id=\"keys-dialog-title\" class=\"text-sm font-semibold text-ink\">AI Provider API Keys</h2><p class=\"text-[11px] text-ink-secondary\">Configure credentials for PDF Schema Rationalization (stored outside Git, mode 0600)</p></div><button type=\"button\" data-action=\"close-keys\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close API keys dialog\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div><div id=\"keys-dialog-body\" class=\"p-4 overflow-y-auto max-h-[calc(100dvh-8rem)] studio-scroll\"><div class=\"text-xs text-ink-muted py-4 text-center\">Loading provider status...</div></div></dialog><div id=\"toast-stack\" class=\"fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none\" aria-live=\"polite\"></div><dialog id=\"pdf-image-lightbox\" class=\"studio-dialog max-w-5xl w-[min(92vw,68rem)]\" closedby=\"any\" aria-labelledby=\"lightbox-title\"><div class=\"flex items-center justify-between px-4 py-2.5 border-b border-subtle bg-elevated gap-3\"><h2 id=\"lightbox-title\" class=\"text-xs font-semibold text-ink font-mono-code truncate\">Image Preview</h2><div class=\"flex items-center gap-2 shrink-0\"><a id=\"lightbox-download\" href=\"#\" download class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors\">Download PNG</a> <button type=\"button\" data-action=\"close-lightbox\" class=\"w-7 h-7 rounded-md inline-flex items-center justify-center text-ink-secondary hover:bg-surface-hover cursor-pointer\" aria-label=\"Close image preview\"><svg viewBox=\"0 0 16 16\" fill=\"none\" class=\"w-4 h-4\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"></path></svg></button></div></div><div class=\"p-4 bg-canvas flex items-center justify-center max-h-[calc(100dvh-7rem)] overflow-auto studio-scroll\"><img id=\"lightbox-img\" src=\"\" alt=\"\" class=\"max-w-full max-h-[calc(100dvh-9rem)] w-auto rounded border border-subtle shadow-lg bg-white\"></div></dialog></body></html>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -169,17 +197,17 @@ func WorkspaceModeNav(mode string, oob bool) templ.Component {
 		}
 		ctx = templ.InitializeContext(ctx)
 		ctx = templ.ClearChildren(ctx)
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, "<nav id=\"workspace-mode-nav\"")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "<nav id=\"workspace-mode-nav\"")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		if oob {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, " hx-swap-oob=\"outerHTML\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, " hx-swap-oob=\"outerHTML\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, " class=\"ml-2 inline-flex items-center p-0.5 rounded-md bg-elevated border border-subtle\" aria-label=\"Workspace mode\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, " class=\"ml-2 inline-flex items-center p-0.5 rounded-md bg-elevated border border-subtle\" aria-label=\"Workspace mode\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -187,67 +215,24 @@ func WorkspaceModeNav(mode string, oob bool) templ.Component {
 			templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
 			templ_7745c5c3_Buffer := templ.GetBuffer()
 			var templ_7745c5c3_ElementScripts []templ.ComponentScript
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "<button type=\"button\" hx-get=\"/workspace/tabular\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "<button type=\"button\" hx-get=\"/workspace/tabular\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			var templ_7745c5c3_Var8 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer",
+			var templ_7745c5c3_Var9 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer",
 				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode != "pdf" && mode != "notebooks"),
 				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode == "pdf" || mode == "notebooks"),
 			}
-			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var8...)
+			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var9...)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			var templ_7745c5c3_Var9 string
-			templ_7745c5c3_Var9, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var8).String()).Resolve(ctx)
+			var templ_7745c5c3_Var10 string
+			templ_7745c5c3_Var10, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var9).String()).Resolve(ctx)
 			if templ_7745c5c3_Err != nil {
 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 1, Col: 0}
 			}
-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var9)
-			if templ_7745c5c3_Err != nil {
-				return templ_7745c5c3_Err
-			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "\"")
-			if templ_7745c5c3_Err != nil {
-				return templ_7745c5c3_Err
-			}
-			templ_7745c5c3_Err = templ.RenderScriptItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_ElementScripts...)
-			if templ_7745c5c3_Err != nil {
-				return templ_7745c5c3_Err
-			}
-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteTo(templ_7745c5c3_ElementWriter)
-			if templ_7745c5c3_Err != nil {
-				return templ_7745c5c3_Err
-			}
-			templ.ReleaseBuffer(templ_7745c5c3_Buffer)
-		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, ">Tabular SQL</button> ")
-		if templ_7745c5c3_Err != nil {
-			return templ_7745c5c3_Err
-		}
-		{
-			templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
-			templ_7745c5c3_Buffer := templ.GetBuffer()
-			var templ_7745c5c3_ElementScripts []templ.ComponentScript
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "<button type=\"button\" hx-get=\"/workspace/pdf\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"")
-			if templ_7745c5c3_Err != nil {
-				return templ_7745c5c3_Err
-			}
-			var templ_7745c5c3_Var10 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1",
-				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode == "pdf"),
-				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode != "pdf"),
-			}
-			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var10...)
-			if templ_7745c5c3_Err != nil {
-				return templ_7745c5c3_Err
-			}
-			var templ_7745c5c3_Var11 string
-			templ_7745c5c3_Var11, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var10).String()).Resolve(ctx)
-			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 1, Col: 0}
-			}
-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var11)
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var10)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -265,7 +250,7 @@ func WorkspaceModeNav(mode string, oob bool) templ.Component {
 			}
 			templ.ReleaseBuffer(templ_7745c5c3_Buffer)
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 21, "><span>PDF Studio</span></button> ")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 21, ">Tabular SQL</button> ")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -273,24 +258,24 @@ func WorkspaceModeNav(mode string, oob bool) templ.Component {
 			templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
 			templ_7745c5c3_Buffer := templ.GetBuffer()
 			var templ_7745c5c3_ElementScripts []templ.ComponentScript
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 22, "<button type=\"button\" hx-get=\"/workspace/notebooks\" hx-swap=\"none\" class=\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 22, "<button type=\"button\" hx-get=\"/workspace/pdf\" hx-target=\"#workspace-main\" hx-swap=\"outerHTML\" class=\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			var templ_7745c5c3_Var12 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1",
-				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode == "notebooks"),
-				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode != "notebooks"),
+			var templ_7745c5c3_Var11 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1",
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode == "pdf"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode != "pdf"),
 			}
-			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var12...)
+			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var11...)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			var templ_7745c5c3_Var13 string
-			templ_7745c5c3_Var13, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var12).String()).Resolve(ctx)
+			var templ_7745c5c3_Var12 string
+			templ_7745c5c3_Var12, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var11).String()).Resolve(ctx)
 			if templ_7745c5c3_Err != nil {
 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 1, Col: 0}
 			}
-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var13)
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var12)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -308,7 +293,50 @@ func WorkspaceModeNav(mode string, oob bool) templ.Component {
 			}
 			templ.ReleaseBuffer(templ_7745c5c3_Buffer)
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 24, "><span>Notebooks</span></button></nav>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 24, "><span>PDF Studio</span></button> ")
+		if templ_7745c5c3_Err != nil {
+			return templ_7745c5c3_Err
+		}
+		{
+			templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
+			templ_7745c5c3_Buffer := templ.GetBuffer()
+			var templ_7745c5c3_ElementScripts []templ.ComponentScript
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 25, "<button type=\"button\" hx-get=\"/workspace/notebooks\" hx-swap=\"none\" class=\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			var templ_7745c5c3_Var13 = []any{"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1",
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode == "notebooks"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode != "notebooks"),
+			}
+			templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var13...)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			var templ_7745c5c3_Var14 string
+			templ_7745c5c3_Var14, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var13).String()).Resolve(ctx)
+			if templ_7745c5c3_Err != nil {
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/layout.templ`, Line: 1, Col: 0}
+			}
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var14)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 26, "\"")
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ_7745c5c3_Err = templ.RenderScriptItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_ElementScripts...)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteTo(templ_7745c5c3_ElementWriter)
+			if templ_7745c5c3_Err != nil {
+				return templ_7745c5c3_Err
+			}
+			templ.ReleaseBuffer(templ_7745c5c3_Buffer)
+		}
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 27, "><span>Notebooks</span></button></nav>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -333,7 +361,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		}
 		ctx = templ.InitializeContext(ctx)
 		ctx = templ.ClearChildren(ctx)
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 25, "<main id=\"workspace-main\" class=\"h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 28, "<main id=\"workspace-main\" class=\"h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -341,7 +369,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 26, "<section class=\"flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas\"><div id=\"workbench-pane\" class=\"shrink-0 border-b border-subtle bg-panel\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 29, "<section class=\"flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas\"><div id=\"workbench-pane\" class=\"shrink-0 border-b border-subtle bg-panel\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -349,7 +377,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 27, "</div><div id=\"results-pane\" class=\"flex-1 min-h-0 flex flex-col overflow-hidden\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 30, "</div><div id=\"results-pane\" class=\"flex-1 min-h-0 flex flex-col overflow-hidden\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -357,7 +385,7 @@ func WorkspaceMain(vm PageVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 28, "</div></section></main>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 31, "</div></section></main>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

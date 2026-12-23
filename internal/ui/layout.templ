@@ -93,51 +93,52 @@ templ StudioPage(vm PageVM) {
 					id="notebooks-shell"
 					hidden
 					aria-label="Marimo Notebooks"
-					class="h-[calc(100dvh-2.75rem)] flex flex-col min-w-0 overflow-hidden bg-canvas"
+					class="h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden bg-canvas"
 				>
-					<div class="py-1.5 px-3.5 shrink-0 bg-panel border-b border-subtle flex items-center justify-between gap-2">
-						<div class="flex items-center gap-2 min-w-0">
-							<span class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
-							<span class="text-xs font-medium text-ink truncate">Marimo Notebooks</span>
-							<span class="hidden sm:inline text-[11px] text-ink-muted">Tables synced to <span class="font-mono-code">_studio_data/</span></span>
+					@NotebooksRail(vm.Notebooks, false)
+					<div class="flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas">
+						<div class="py-1.5 px-3.5 shrink-0 bg-panel border-b border-subtle flex items-center justify-between gap-2">
+							<div class="flex items-center gap-2 min-w-0">
+								<span class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+								<span id="marimo-active-name" class="text-xs font-medium font-mono-code text-ink truncate">
+									if vm.Notebooks.ActiveFile != "" {
+										{ vm.Notebooks.ActiveFile }
+									} else {
+										Marimo Notebooks
+									}
+								</span>
+								<span class="hidden sm:inline text-[11px] text-ink-muted">· DuckDB tables ready in <span class="font-mono-code">con</span></span>
+							</div>
+							<div class="flex items-center gap-1.5 shrink-0">
+								<button
+									type="button"
+									hx-post="/notebooks-control/restart"
+									hx-swap="none"
+									class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer"
+									title="Restart the managed marimo notebook server"
+								>
+									Restart
+								</button>
+								<a
+									id="marimo-popout"
+									href="/notebooks/"
+									target="_blank"
+									rel="noopener noreferrer"
+									class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors"
+									title="Open current notebook in a separate browser tab"
+								>
+									Pop Out
+								</a>
+							</div>
 						</div>
-						<div class="flex items-center gap-1.5 shrink-0">
-							<button
-								type="button"
-								hx-post="/notebooks-control/sync-datasets"
-								hx-swap="none"
-								class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer"
-								title="Export current DuckDB tables as Parquet snapshots under notebooks/_studio_data/"
-							>
-								Sync Tables
-							</button>
-							<button
-								type="button"
-								hx-post="/notebooks-control/restart"
-								hx-swap="none"
-								class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer"
-								title="Restart the managed marimo notebook server"
-							>
-								Restart
-							</button>
-							<a
-								id="marimo-popout"
-								href="/notebooks/"
-								target="_blank"
-								rel="noopener noreferrer"
-								class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors"
-							>
-								Open in New Tab
-							</a>
-						</div>
+						<iframe
+							id="marimo-frame"
+							title="Marimo Notebooks"
+							class="flex-1 w-full min-h-0 border-0 bg-canvas"
+							allow="clipboard-read; clipboard-write; microphone"
+							allowfullscreen
+						></iframe>
 					</div>
-					<iframe
-						id="marimo-frame"
-						title="Marimo Notebooks"
-						class="flex-1 w-full min-h-0 border-0 bg-canvas"
-						allow="clipboard-read; clipboard-write; microphone"
-						allowfullscreen
-					></iframe>
 				</section>
 			}
 

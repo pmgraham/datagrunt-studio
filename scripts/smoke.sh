@@ -64,10 +64,12 @@ CSV_OUT="$(curl -sf -b "$COOKIE_JAR" -H "X-CSRF-Token: ${CSRF_TOKEN}" \
   "${BASE}/export")"
 echo "$CSV_OUT" | grep -q "sku_name"
 
-echo "[6/8] GET /workspace/notebooks starts marimo sidecar and GET /notebooks/ proxies HTML"
+echo "[6/8] GET /workspace/notebooks starts marimo sidecar, opens welcome_studio.py, and proxies HTML"
 NB_SWITCH_HDRS="$(mktemp)"
-curl -sf -D "$NB_SWITCH_HDRS" -b "$COOKIE_JAR" "${BASE}/workspace/notebooks" >/dev/null
+NB_SWITCH_BODY="$(curl -sf -D "$NB_SWITCH_HDRS" -b "$COOKIE_JAR" "${BASE}/workspace/notebooks")"
 grep -qi "studio:show-notebooks" "$NB_SWITCH_HDRS"
+grep -qF "/notebooks/?file=welcome_studio.py" "$NB_SWITCH_HDRS"
+echo "$NB_SWITCH_BODY" | grep -q 'id="notebooks-rail"'
 rm -f "$NB_SWITCH_HDRS"
 NB_HTML="$(curl -sf -b "$COOKIE_JAR" "${BASE}/notebooks/")"
 echo "$NB_HTML" | grep -qi "marimo"

@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +25,11 @@ import (
 )
 
 const welcomeNotebookName = "welcome_studio.py"
+
+var (
+	validNotebookNameRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\.py$`)
+	unsafeNotebookCharsRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+)
 
 func (s *Server) marimoAvailable() bool {
 	return s.cfg.MarimoEnabled && s.marimo != nil
@@ -76,8 +84,139 @@ func (s *Server) ensureNotebooksDir() (string, error) {
 	return dir, nil
 }
 
+func notebookURL(filename string) string {
+	if filename == "" {
+		return marimo.BaseURL + "/"
+	}
+	return marimo.BaseURL + "/?file=" + url.QueryEscape(filename)
+}
+
+func randomHex2() string {
+	buf := make([]byte, 2)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+func sanitizeNewNotebookName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, `/\`) {
+		return fmt.Sprintf("notebook_%s_%s.py", time.Now().UTC().Format("20060102_150405"), randomHex2())
+	}
+	cleaned := unsafeNotebookCharsRe.ReplaceAllString(trimmed, "_")
+	cleaned = strings.Trim(cleaned, "_.-")
+	if cleaned == "" {
+		return fmt.Sprintf("notebook_%s_%s.py", time.Now().UTC().Format("20060102_150405"), randomHex2())
+	}
+	if !strings.HasSuffix(strings.ToLower(cleaned), ".py") {
+		cleaned += ".py"
+	} else {
+		cleaned = cleaned[:len(cleaned)-3] + ".py"
+	}
+	if !validNotebookNameRe.MatchString(cleaned) {
+		return fmt.Sprintf("notebook_%s_%s.py", time.Now().UTC().Format("20060102_150405"), randomHex2())
+	}
+	return cleaned
+}
+
+func listNotebooks(dir string) ([]ui.NotebookItem, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	type itemWithTime struct {
+		item ui.NotebookItem
+		mod  time.Time
+	}
+	items := make([]itemWithTime, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		if !validNotebookNameRe.MatchString(name) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		items = append(items, itemWithTime{
+			item: ui.NotebookItem{
+				Name:    name,
+				ModTime: info.ModTime().Local().Format("Jan 2 15:04"),
+			},
+			mod: info.ModTime(),
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].mod.Equal(items[j].mod) {
+			return items[i].mod.After(items[j].mod)
+		}
+		return items[i].item.Name < items[j].item.Name
+	})
+	out := make([]ui.NotebookItem, len(items))
+	for i, it := range items {
+		out[i] = it.item
+	}
+	return out, nil
+}
+
+func readSyncedManifest(notebooksDir string) []worker.SyncedDataset {
+	if notebooksDir == "" {
+		return nil
+	}
+	manifestPath := filepath.Join(notebooksDir, "_studio_data", "manifest.json")
+	info, err := os.Lstat(manifestPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil
+	}
+	var payload struct {
+		Datasets []worker.SyncedDataset `json:"datasets"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil
+	}
+	return payload.Datasets
+}
+
+func (s *Server) buildNotebooksVM(activeFile string, synced []worker.SyncedDataset) ui.NotebooksVM {
+	var notebooks []ui.NotebookItem
+	if s.cfg.NotebooksDir != "" {
+		if listed, err := listNotebooks(s.cfg.NotebooksDir); err == nil {
+			notebooks = listed
+		}
+	}
+	if synced == nil {
+		synced = readSyncedManifest(s.cfg.NotebooksDir)
+	}
+	active := strings.TrimSpace(activeFile)
+	if active == "" && len(notebooks) > 0 {
+		for _, nb := range notebooks {
+			if nb.Name == welcomeNotebookName {
+				active = nb.Name
+				break
+			}
+		}
+		if active == "" {
+			active = notebooks[0].Name
+		}
+	}
+	return ui.NotebooksVM{
+		Notebooks:      notebooks,
+		ActiveFile:     active,
+		SyncedDatasets: synced,
+	}
+}
+
 func writePrivateNotebookFile(dir, filename, content string) error {
-	if filename == "" || strings.ContainsAny(filename, `/\`) || filename == "." || filename == ".." {
+	if filename == "" || strings.ContainsAny(filename, `/\`) || filename == "." || filename == ".." || !validNotebookNameRe.MatchString(filename) {
 		return fmt.Errorf("invalid notebook filename")
 	}
 	dest := filepath.Join(dir, filename)
@@ -132,6 +271,7 @@ func (s *Server) handleWorkspaceNotebooks(w http.ResponseWriter, r *http.Request
 	if err := s.seedWelcomeNotebookIfEmpty(synced); err != nil {
 		s.logger.Warn("could not seed welcome notebook", "err", err)
 	}
+	nbVM := s.buildNotebooksVM("", synced)
 
 	startCtx, cancel := context.WithTimeout(r.Context(), s.marimoStartupTimeout())
 	defer cancel()
@@ -144,11 +284,176 @@ func (s *Server) handleWorkspaceNotebooks(w http.ResponseWriter, r *http.Request
 
 	s.setHXTrigger(w, map[string]any{
 		"studio:show-notebooks": map[string]any{
-			"url":      marimo.BaseURL + "/",
+			"url":      notebookURL(nbVM.ActiveFile),
+			"filename": nbVM.ActiveFile,
 			"navigate": false,
 		},
 	})
-	s.render(w, r, http.StatusOK, ui.WorkspaceModeNav("notebooks", true))
+	s.render(w, r, http.StatusOK, ui.WorkspaceModeNav("notebooks", true), ui.NotebooksRail(nbVM, true))
+}
+
+func (s *Server) handleSelectNotebook(w http.ResponseWriter, r *http.Request) {
+	if !s.marimoAvailable() {
+		s.setToastTrigger(w, "Notebooks are disabled (STUDIO_MARIMO_ENABLED=0)", "error", nil)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	filename := strings.TrimSpace(r.URL.Query().Get("file"))
+	if !validNotebookNameRe.MatchString(filename) {
+		s.setToastTrigger(w, "Invalid notebook name", "error", nil)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	dir, err := s.ensureNotebooksDir()
+	if err != nil {
+		s.logger.Error("notebooks dir unavailable", "err", err)
+		s.setToastTrigger(w, "Notebooks directory unavailable", "error", nil)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	dest := filepath.Join(dir, filename)
+	info, err := os.Lstat(dest)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.setToastTrigger(w, "Notebook not found", "error", nil)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.setToastTrigger(w, "Could not access notebook", "error", nil)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		s.setToastTrigger(w, "Invalid notebook file", "error", nil)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	startCtx, cancel := context.WithTimeout(r.Context(), s.marimoStartupTimeout())
+	defer cancel()
+	if err := s.marimo.EnsureStarted(startCtx); err != nil {
+		s.logger.Error("failed starting marimo sidecar", "err", err)
+		s.setToastTrigger(w, "Notebook server failed to start", "error", nil)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	nbVM := s.buildNotebooksVM(filename, nil)
+	s.setHXTrigger(w, map[string]any{
+		"studio:show-notebooks": map[string]any{
+			"url":      notebookURL(filename),
+			"filename": filename,
+			"navigate": true,
+		},
+	})
+	s.render(w, r, http.StatusOK, ui.NotebooksRail(nbVM, true))
+}
+
+func (s *Server) handleCreateNotebook(w http.ResponseWriter, r *http.Request) {
+	if !s.marimoAvailable() {
+		s.setToastTrigger(w, "Notebooks are disabled (STUDIO_MARIMO_ENABLED=0)", "error", nil)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	_ = r.ParseForm()
+	filename := sanitizeNewNotebookName(r.FormValue("name"))
+	synced := s.syncNotebooksBestEffort(r.Context())
+
+	dir, err := s.ensureNotebooksDir()
+	if err != nil {
+		s.logger.Error("notebooks dir unavailable", "err", err)
+		s.setToastTrigger(w, "Notebooks directory unavailable", "error", nil)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	content := sqlgen.BuildMarimoNotebook(s.toSyncedDatasetRefs(synced), "")
+	if err := writePrivateNotebookFile(dir, filename, content); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			s.setToastTrigger(w, "Notebook already exists", "error", nil)
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		s.logger.Error("failed creating marimo notebook", "err", err)
+		s.setToastTrigger(w, "Could not create notebook file", "error", nil)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	startCtx, cancel := context.WithTimeout(r.Context(), s.marimoStartupTimeout())
+	defer cancel()
+	if err := s.marimo.EnsureStarted(startCtx); err != nil {
+		s.logger.Error("failed starting marimo sidecar", "err", err)
+		s.setToastTrigger(w, "Notebook created, but notebook server failed to start", "error", nil)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	nbVM := s.buildNotebooksVM(filename, synced)
+	s.setToastTrigger(w, "Created notebook "+filename, "info", map[string]any{
+		"studio:show-notebooks": map[string]any{
+			"url":      notebookURL(filename),
+			"filename": filename,
+			"navigate": true,
+		},
+	})
+	s.render(w, r, http.StatusOK, ui.NotebooksRail(nbVM, true))
+}
+
+func (s *Server) handleDeleteNotebook(w http.ResponseWriter, r *http.Request) {
+	if !s.marimoAvailable() {
+		s.setToastTrigger(w, "Notebooks are disabled (STUDIO_MARIMO_ENABLED=0)", "error", nil)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	name := strings.TrimSpace(r.PathValue("name"))
+	if !validNotebookNameRe.MatchString(name) {
+		s.setToastTrigger(w, "Invalid notebook name", "error", nil)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	dir, err := s.ensureNotebooksDir()
+	if err != nil {
+		s.logger.Error("notebooks dir unavailable", "err", err)
+		s.setToastTrigger(w, "Notebooks directory unavailable", "error", nil)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	dest := filepath.Join(dir, name)
+	info, err := os.Lstat(dest)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.setToastTrigger(w, "Notebook not found", "error", nil)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.setToastTrigger(w, "Could not delete notebook", "error", nil)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		s.setToastTrigger(w, "Refusing to delete non-regular file", "error", nil)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if err := os.Remove(dest); err != nil {
+		s.logger.Error("failed deleting notebook", "err", err)
+		s.setToastTrigger(w, "Could not delete notebook", "error", nil)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	nbVM := s.buildNotebooksVM("", nil)
+	s.setToastTrigger(w, "Deleted notebook "+name, "info", map[string]any{
+		"studio:show-notebooks": map[string]any{
+			"url":      notebookURL(nbVM.ActiveFile),
+			"filename": nbVM.ActiveFile,
+			"navigate": true,
+		},
+	})
+	s.render(w, r, http.StatusOK, ui.NotebooksRail(nbVM, true))
 }
 
 func (s *Server) handleSyncNotebookDatasets(w http.ResponseWriter, r *http.Request) {
@@ -168,12 +473,13 @@ func (s *Server) handleSyncNotebookDatasets(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	nbVM := s.buildNotebooksVM("", resp.Datasets)
 	label := "table"
 	if resp.Count != 1 {
 		label = "tables"
 	}
 	s.setToastTrigger(w, fmt.Sprintf("Synced %d %s to notebooks/_studio_data", resp.Count, label), "info", nil)
-	w.WriteHeader(http.StatusOK)
+	s.render(w, r, http.StatusOK, ui.NotebooksRail(nbVM, true))
 }
 
 func (s *Server) handleOpenSQLInMarimo(w http.ResponseWriter, r *http.Request) {
@@ -195,9 +501,7 @@ func (s *Server) handleOpenSQLInMarimo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	randBuf := make([]byte, 2)
-	_, _ = rand.Read(randBuf)
-	filename := fmt.Sprintf("studio_query_%s_%s.py", time.Now().UTC().Format("20060102_150405"), hex.EncodeToString(randBuf))
+	filename := fmt.Sprintf("studio_query_%s_%s.py", time.Now().UTC().Format("20060102_150405"), randomHex2())
 	content := sqlgen.BuildMarimoNotebook(s.toSyncedDatasetRefs(synced), sqlText)
 	if err := writePrivateNotebookFile(dir, filename, content); err != nil {
 		s.logger.Error("failed writing marimo notebook", "err", err)
@@ -215,14 +519,15 @@ func (s *Server) handleOpenSQLInMarimo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetURL := marimo.BaseURL + "/?file=" + url.QueryEscape(filename)
+	nbVM := s.buildNotebooksVM(filename, synced)
 	s.setToastTrigger(w, "Opened notebook "+filename, "info", map[string]any{
 		"studio:show-notebooks": map[string]any{
-			"url":      targetURL,
+			"url":      notebookURL(filename),
+			"filename": filename,
 			"navigate": true,
 		},
 	})
-	s.render(w, r, http.StatusOK, ui.WorkspaceModeNav("notebooks", true))
+	s.render(w, r, http.StatusOK, ui.WorkspaceModeNav("notebooks", true), ui.NotebooksRail(nbVM, true))
 }
 
 func (s *Server) handleRestartMarimo(w http.ResponseWriter, r *http.Request) {
@@ -242,8 +547,8 @@ func (s *Server) handleRestartMarimo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.setToastTrigger(w, "Marimo notebook server restarted", "info", map[string]any{
-		"studio:reload-notebooks": map[string]string{
-			"url": marimo.BaseURL + "/",
+		"studio:reload-notebooks": map[string]any{
+			"keepCurrent": true,
 		},
 	})
 	w.WriteHeader(http.StatusOK)

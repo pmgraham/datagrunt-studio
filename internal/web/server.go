@@ -89,6 +89,9 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger, opt
 	mux.HandleFunc("GET /workspace/tabular", s.handleWorkspaceTabular)
 	mux.HandleFunc("GET /workspace/pdf", s.handleWorkspacePDF)
 	mux.HandleFunc("GET /workspace/notebooks", s.handleWorkspaceNotebooks)
+	mux.HandleFunc("GET /notebooks-control/select", s.handleSelectNotebook)
+	mux.HandleFunc("POST /notebooks-control/create", s.handleCreateNotebook)
+	mux.HandleFunc("DELETE /notebooks-control/files/{name}", s.handleDeleteNotebook)
 	mux.HandleFunc("POST /notebooks-control/sync-datasets", s.handleSyncNotebookDatasets)
 	mux.HandleFunc("POST /notebooks-control/open-sql", s.handleOpenSQLInMarimo)
 	mux.HandleFunc("POST /notebooks-control/restart", s.handleRestartMarimo)
@@ -212,6 +215,9 @@ func (s *Server) buildPageVM(ctx context.Context) (ui.PageVM, error) {
 			Limit:      defaultPageSize,
 			ExportName: "query_export",
 		},
+	}
+	if vm.MarimoEnabled {
+		vm.Notebooks = s.buildNotebooksVM("", nil)
 	}
 
 	if len(datasets) > 0 {

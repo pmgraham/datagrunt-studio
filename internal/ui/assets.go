@@ -232,6 +232,19 @@ type ResultsVM struct {
 	ExportName    string
 }
 
+// NotebookItem represents one marimo .py notebook file in Studio's notebooks directory.
+type NotebookItem struct {
+	Name    string
+	ModTime string
+}
+
+// NotebooksVM holds state for rendering the Studio Notebooks sidebar rail.
+type NotebooksVM struct {
+	Notebooks      []NotebookItem
+	ActiveFile     string
+	SyncedDatasets []worker.SyncedDataset
+}
+
 // PageVM is the top-level view model for the Studio workspace page.
 type PageVM struct {
 	DatagruntVersion   string
@@ -243,6 +256,7 @@ type PageVM struct {
 	Workbench          WorkbenchVM
 	Results            ResultsVM
 	PDF                PDFWorkspaceVM
+	Notebooks          NotebooksVM
 }
 
 // PDFWorkspaceVM holds state for the PDF Extraction & Rationalization workspace.
