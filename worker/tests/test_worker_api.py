@@ -583,3 +583,57 @@ def test_fresh_data_dir_seeds_sample_datasets(tmp_path: Path) -> None:
             }
     finally:
         app.state.session.close()
+
+
+def test_sync_parquet_skips_rewrite_when_unchanged_and_resyncs_on_mutation(client: TestClient) -> None:
+    import time
+
+    notebook_data_dir: Path = client.app.state.session.notebook_data_dir
+    manifest_path = notebook_data_dir / "manifest.json"
+
+    # 1. Initial sync writes manifest.json for the 3 seeded datasets.
+    r1 = client.post("/datasets/sync-parquet", headers=_headers())
+    assert r1.status_code == 200
+    res1 = r1.json()
+    assert manifest_path.is_file()
+    assert res1["count"] == 3
+    mtime1 = manifest_path.stat().st_mtime_ns
+
+    # 2. Re-sync without any DuckDB mutation must not rewrite manifest.json.
+    time.sleep(0.02)
+    r2 = client.post("/datasets/sync-parquet", headers=_headers())
+    assert r2.status_code == 200
+    res2 = r2.json()
+    assert res2["datasets"] == res1["datasets"]
+    assert manifest_path.stat().st_mtime_ns == mtime1
+
+    # 3. force=true bypasses the skip and rewrites manifest.json.
+    time.sleep(0.02)
+    r3 = client.post("/datasets/sync-parquet?force=true", headers=_headers())
+    assert r3.status_code == 200
+    mtime2 = manifest_path.stat().st_mtime_ns
+    assert mtime2 > mtime1
+
+    # 4. Non-SELECT SQL DDL mutation triggers a re-sync on the next call.
+    q = client.post(
+        "/query",
+        headers=_headers(),
+        json={"sql": "CREATE TABLE transformed.extra AS SELECT 1 AS x"},
+    )
+    assert q.status_code == 200
+    time.sleep(0.02)
+    r4 = client.post("/datasets/sync-parquet", headers=_headers())
+    assert r4.status_code == 200
+    res4 = r4.json()
+    assert any(d["short_table"] == "transformed.extra" for d in res4["datasets"])
+    mtime3 = manifest_path.stat().st_mtime_ns
+    assert mtime3 > mtime2
+
+    # 5. Manually deleting a synced parquet file triggers re-export and manifest rewrite.
+    extra_pq = notebook_data_dir / "transformed" / "extra.parquet"
+    extra_pq.unlink()
+    time.sleep(0.02)
+    r5 = client.post("/datasets/sync-parquet", headers=_headers())
+    assert r5.status_code == 200
+    assert extra_pq.is_file()
+    assert manifest_path.stat().st_mtime_ns > mtime3

@@ -198,6 +198,36 @@ def _write_private_file(path: Path, content: str) -> None:
         raise
 
 
+def _load_valid_manifest(notebook_data_dir: Path) -> list[dict[str, Any]] | None:
+    manifest_path = notebook_data_dir / "manifest.json"
+    if not manifest_path.exists() or manifest_path.is_symlink() or not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    datasets = raw.get("datasets")
+    if not isinstance(datasets, list):
+        return None
+    data_root = notebook_data_dir.resolve()
+    base_dir = notebook_data_dir.parent
+    for entry in datasets:
+        if not isinstance(entry, dict):
+            return None
+        rel = entry.get("relative_path")
+        if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+            return None
+        raw_pq = base_dir / rel
+        if raw_pq.is_symlink():
+            return None
+        pq = raw_pq.resolve()
+        if not pq.is_relative_to(data_root) or not pq.is_file():
+            return None
+    return datasets
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     session = StudioSession(settings=settings)
     app = FastAPI(title="Datagrunt Studio Worker", docs_url=None, redoc_url=None, openapi_url=None)
@@ -442,6 +472,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 materialized = _to_dto(ds).model_dump()
             except Exception as exc:
                 raise http_error(400, "Could not materialize table", exc) from exc
+        if any(not s.has_result_set and not s.error for s in stmts):
+            session.registry.mark_dirty()
         session.registry.sync_unregistered()
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
@@ -546,14 +578,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/datasets/sync-parquet")
-    def sync_datasets_parquet() -> dict[str, Any]:
+    def sync_datasets_parquet(force: bool = Query(default=False)) -> dict[str, Any]:
         try:
+            registry = session.registry
+            current_version = registry.version
             notebook_data_dir = session.notebook_data_dir
+            if not force and session.last_synced_version == current_version:
+                cached = _load_valid_manifest(notebook_data_dir)
+                if cached is not None:
+                    return {"datasets": cached, "count": len(cached)}
+
             ensure_private_dir(notebook_data_dir, strict_ownership=False)
             keep_paths: set[Path] = set()
             synced_entries: list[dict[str, Any]] = []
 
-            for ds in session.registry.list():
+            for ds in registry.list():
                 schema_part = sanitize_ident(ds.schema_name).lower() or "imported"
                 table_part = sanitize_ident(ds.table.split(".")[-1]).lower() or "dataset"
                 schema_dir = notebook_data_dir / schema_part
@@ -599,6 +638,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             manifest_path = notebook_data_dir / "manifest.json"
             _write_private_file(manifest_path, json.dumps({"datasets": synced_entries}, indent=2) + "\n")
+            session.last_synced_version = current_version
             return {"datasets": synced_entries, "count": len(synced_entries)}
         except Exception as exc:
             raise http_error(500, "Could not sync datasets for notebooks", exc) from exc

@@ -1,6 +1,7 @@
 IMAGE    := datagrunt-studio
 NAME     := datagrunt-studio
-DATA_DIR := $(CURDIR)/.container-data
+DATA_DIR         := $(CURDIR)/.container-data
+CONTAINER_MEMORY ?= 4G
 
 -include .env
 
@@ -73,6 +74,7 @@ container-build: check-cli
 up: container-build
 	@mkdir -p $(DATA_DIR)/secrets && chmod 0700 $(DATA_DIR) $(DATA_DIR)/secrets
 	container run --detach --name $(NAME) \
+	  --memory $(CONTAINER_MEMORY) \
 	  --publish 127.0.0.1:3000:3000 \
 	  -e STUDIO_HOST=0.0.0.0 \
 	  -e STUDIO_ALLOW_NON_LOOPBACK=1 \

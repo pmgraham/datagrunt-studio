@@ -48,6 +48,14 @@ class SessionRegistry:
         self._engine = engine
         self._metadata_path = metadata_path
         self._datasets: dict[str, Dataset] = {}
+        self._version: int = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
+
+    def mark_dirty(self) -> None:
+        self._version += 1
 
     def _save_metadata(self) -> None:
         if self._metadata_path is None:
@@ -147,6 +155,7 @@ class SessionRegistry:
         self.sync_unregistered()
         self.update_search_path()
         self._save_metadata()
+        self.mark_dirty()
         return len(self._datasets)
 
     def _unique_table(self, name: str, sheet: str | None, schema: str = "imported") -> str:
@@ -179,6 +188,7 @@ class SessionRegistry:
         )
         self._datasets[ds.id] = ds
         self._save_metadata()
+        self.mark_dirty()
         return ds
 
     def add_from_parquet(
@@ -239,6 +249,7 @@ class SessionRegistry:
             row_count=self._engine.table_row_count(ds.table),
         )
         self._datasets[dataset_id] = updated
+        self.mark_dirty()
         return updated
 
     def move_schema(self, dataset_id: str, new_schema: str) -> Dataset | None:
@@ -267,6 +278,7 @@ class SessionRegistry:
         updated = dataclasses.replace(ds, table=new_qualified, schema_name=clean_schema)
         self._datasets[dataset_id] = updated
         self._save_metadata()
+        self.mark_dirty()
         return updated
 
     def remove(self, dataset_id: str) -> bool:
@@ -276,6 +288,7 @@ class SessionRegistry:
         self._engine.drop_table(ds.table)
         self.update_search_path()
         self._save_metadata()
+        self.mark_dirty()
         return True
 
     def sync_unregistered(self) -> None:
@@ -304,6 +317,7 @@ class SessionRegistry:
             added = True
         if removed and not added:
             self._save_metadata()
+            self.mark_dirty()
 
     def update_search_path(self) -> None:
         schemas = ["main", "imported", "transformed"]
@@ -320,3 +334,4 @@ class SessionRegistry:
         self._engine.create_schema("transformed")
         self.update_search_path()
         self._save_metadata()
+        self.mark_dirty()
