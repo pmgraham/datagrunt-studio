@@ -107,6 +107,20 @@ func TestBuildMarimoNotebookStructureAndMultipleSchemas(t *testing.T) {
 	if !strings.Contains(nb, "def _(Path, duckdb, json, mo, studio_manifest):") || !strings.Contains(nb, "return (con,)") {
 		t.Fatalf("missing cell 2 signature/return:\n%s", nb)
 	}
+	cell2Marker := "def _(Path, duckdb, json, mo, studio_manifest):"
+	cell2Start := strings.Index(nb, cell2Marker)
+	cell2Rest := nb[cell2Start:]
+	cell2End := strings.Index(cell2Rest, "@app.cell")
+	if cell2End < 0 {
+		t.Fatalf("missing cell 3 after cell 2:\n%s", nb)
+	}
+	cell2 := cell2Rest[:cell2End]
+	if !strings.Contains(cell2, "con = duckdb.default_connection()") {
+		t.Fatalf("expected cell 2 to contain `con = duckdb.default_connection()`:\n%s", cell2)
+	}
+	if strings.Contains(cell2, "con = duckdb.connect()") {
+		t.Fatalf("cell 2 must not contain `con = duckdb.connect()`:\n%s", cell2)
+	}
 	if !strings.Contains(nb, "_manifest_path = Path(studio_manifest())") {
 		t.Fatalf("missing manifest path resolution in cell 2:\n%s", nb)
 	}
@@ -310,6 +324,7 @@ write_pq(root / "escape.parquet", "SELECT 999 AS secret")
 		verifyPy := `
 import importlib.util
 import sys
+import marimo as mo
 
 nb_path = sys.argv[1]
 spec = importlib.util.spec_from_file_location("studio_nb", nb_path)
@@ -326,6 +341,9 @@ assert rows2 == [(42,)], f"unexpected second_schema_tbl rows: {rows2!r}"
 
 rows3 = con.execute('SELECT id, label FROM "odd schema"."tbl ""1"""').fetchall()
 assert rows3 == [(7, "quoted")], f"unexpected hostile table rows: {rows3!r}"
+
+rows_default = mo.sql("SELECT COUNT(*) AS n FROM imported.added_after")
+assert rows_default.to_dicts() == [{"n": 2}], f"unexpected mo.sql count without engine=: {rows_default!r}"
 
 try:
     bad = con.execute("SELECT * FROM imported.escaped_tbl").fetchall()
@@ -344,6 +362,143 @@ else:
 		}
 		if checkErr != nil {
 			t.Fatalf("marimo check failed: %v\noutput:\n%s", checkErr, string(checkOut))
+		}
+	})
+
+	t.Run("drops_stale_studio_views_and_preserves_user_views", func(t *testing.T) {
+		nbDir := t.TempDir()
+		dataDir := filepath.Join(nbDir, "_studio_data")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatalf("mkdir dataDir: %v", err)
+		}
+
+		nbPath := filepath.Join(nbDir, "nb.py")
+		if err := os.WriteFile(nbPath, []byte(nb), 0o600); err != nil {
+			t.Fatalf("write notebook: %v", err)
+		}
+
+		setupPy := `
+import sys
+from pathlib import Path
+import duckdb
+
+data_dir = Path(sys.argv[1])
+
+def write_pq(path: Path, sql: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    escaped = path.as_posix().replace("'", "''")
+    con.execute(f"COPY ({sql}) TO '{escaped}' (FORMAT PARQUET)")
+    con.close()
+
+write_pq(data_dir / "imported" / "keep_tbl.parquet", "SELECT 1 AS id, 'stay' AS label UNION ALL SELECT 2, 'kept'")
+write_pq(data_dir / "imported" / "drop_tbl.parquet", "SELECT 10 AS id, 'gone' AS label")
+`
+		if out, err := exec.Command(pyBin, "-c", setupPy, dataDir).CombinedOutput(); err != nil {
+			t.Fatalf("create parquet fixtures failed: %v\noutput:\n%s", err, string(out))
+		}
+
+		manifest := map[string]any{
+			"datasets": []map[string]any{
+				{
+					"short_table":   "imported.keep_tbl",
+					"schema_name":   "imported",
+					"table_name":    "keep_tbl",
+					"relative_path": "_studio_data/imported/keep_tbl.parquet",
+					"row_count":     2,
+				},
+				{
+					"short_table":   "imported.drop_tbl",
+					"schema_name":   "imported",
+					"table_name":    "drop_tbl",
+					"relative_path": "_studio_data/imported/drop_tbl.parquet",
+					"row_count":     1,
+				},
+			},
+		}
+		rawManifest, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		manifestPath := filepath.Join(dataDir, "manifest.json")
+		if err := os.WriteFile(manifestPath, rawManifest, 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+
+		verifyPy := `
+import importlib.util
+import json
+import sys
+from pathlib import Path
+import duckdb
+import marimo as mo
+
+nb_path = Path(sys.argv[1])
+manifest_path = Path(sys.argv[2])
+
+spec = importlib.util.spec_from_file_location("studio_nb_stale", nb_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. Load and execute app.run() on nb.py.
+mod.app.run()
+
+# 2. Create a user-defined view on duckdb.default_connection() that does not reference _studio_data/.
+duckdb.default_connection().execute(
+    "CREATE OR REPLACE VIEW main.user_keep AS SELECT 42 AS answer"
+)
+
+# 3. Confirm imported.keep_tbl, imported.drop_tbl, and main.user_keep return expected results via mo.sql without engine=.
+keep_before = mo.sql("SELECT id, label FROM imported.keep_tbl ORDER BY id")
+assert keep_before.to_dicts() == [
+    {"id": 1, "label": "stay"},
+    {"id": 2, "label": "kept"},
+], f"unexpected keep_tbl rows before refresh: {keep_before!r}"
+
+drop_before = mo.sql("SELECT id, label FROM imported.drop_tbl ORDER BY id")
+assert drop_before.to_dicts() == [
+    {"id": 10, "label": "gone"},
+], f"unexpected drop_tbl rows before refresh: {drop_before!r}"
+
+user_before = mo.sql("SELECT answer FROM main.user_keep")
+assert user_before.to_dicts() == [{"answer": 42}], f"unexpected user_keep before refresh: {user_before!r}"
+
+# 4. Rewrite manifest.json to contain ONLY imported.keep_tbl.
+updated_manifest = {
+    "datasets": [
+        {
+            "short_table": "imported.keep_tbl",
+            "schema_name": "imported",
+            "table_name": "keep_tbl",
+            "relative_path": "_studio_data/imported/keep_tbl.parquet",
+            "row_count": 2,
+        }
+    ]
+}
+manifest_path.write_text(json.dumps(updated_manifest, indent=2), encoding="utf-8")
+
+# 5. Re-execute app.run() in the same Python process (reusing duckdb.default_connection()).
+mod.app.run()
+
+# 6. Assert keep_tbl and user_keep remain, and drop_tbl raises an exception.
+keep_after = mo.sql("SELECT id, label FROM imported.keep_tbl ORDER BY id")
+assert keep_after.to_dicts() == [
+    {"id": 1, "label": "stay"},
+    {"id": 2, "label": "kept"},
+], f"unexpected keep_tbl rows after refresh: {keep_after!r}"
+
+user_after = mo.sql("SELECT answer FROM main.user_keep")
+assert user_after.to_dicts() == [{"answer": 42}], f"unexpected user_keep after refresh: {user_after!r}"
+
+try:
+    stale = mo.sql("SELECT * FROM imported.drop_tbl")
+except Exception:
+    pass
+else:
+    raise AssertionError(f"stale studio view imported.drop_tbl was not dropped: {stale!r}")
+`
+		if out, err := exec.Command(pyBin, "-c", verifyPy, nbPath, manifestPath).CombinedOutput(); err != nil {
+			t.Fatalf("stale view runtime verification failed: %v\noutput:\n%s\nsource:\n%s", err, string(out), nb)
 		}
 	})
 
