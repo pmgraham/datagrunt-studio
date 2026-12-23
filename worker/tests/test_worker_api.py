@@ -354,3 +354,232 @@ def test_sync_parquet_auth_manifest_stale_cleanup_and_sandbox(client: TestClient
 
     assert "top-secret-notebook" in secret_nb.read_text(encoding="utf-8")
     assert "sk-secret" in secret_cfg.read_text(encoding="utf-8")
+
+
+def _import_preamble(
+    tc: TestClient,
+    *,
+    normalize_columns: bool = True,
+    force_text: bool = True,
+) -> dict:
+    preamble = (FIXTURES / "preamble.csv").read_bytes()
+    stage = tc.post(
+        "/datasets/stage",
+        headers=_headers(),
+        files={"files": ("preamble.csv", preamble, "text/csv")},
+    )
+    assert stage.status_code == 200
+    staged_id = stage.json()["files"][0]["staged_id"]
+
+    confirm = tc.post(
+        "/datasets/confirm",
+        headers=_headers(),
+        json={
+            "items": [
+                {
+                    "staged_id": staged_id,
+                    "filename": "preamble.csv",
+                    "normalize_columns": normalize_columns,
+                    "force_text": force_text,
+                    "skip_rows": 3,
+                    "has_header": True,
+                }
+            ]
+        },
+    )
+    assert confirm.status_code == 200
+    imported_id = confirm.json()["imported_ids"][0]
+    return next(d for d in confirm.json()["datasets"] if d["id"] == imported_id)
+
+
+def test_restart_preserves_imported_materialized_and_cast_datasets(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    settings = Settings(data_dir=data_dir, seed_dir=SEED_DIR, worker_token=TOKEN)
+
+    app1 = create_app(settings=settings)
+    try:
+        with TestClient(app1) as tc:
+            seed_res = tc.get("/datasets", headers=_headers())
+            assert seed_res.status_code == 200
+            seed_datasets = seed_res.json()["datasets"]
+            seed_names = {d["name"] for d in seed_datasets}
+            assert seed_names == {"raw_sales_data.csv", "region_master.csv", "q4_forecast.xlsx"}
+            sales = next(d for d in seed_datasets if d["name"] == "raw_sales_data.csv")
+            expected_sales_rows = sales["row_count"]
+
+            preamble_ds = _import_preamble(tc, normalize_columns=True, force_text=True)
+            assert preamble_ds["name"] == "preamble.csv"
+            assert preamble_ds["short_table"] == "imported.preamble"
+            assert preamble_ds["row_count"] == 2
+            expected_preamble_rows = preamble_ds["row_count"]
+
+            mat = tc.post(
+                "/query",
+                headers=_headers(),
+                json={
+                    "sql": "SELECT * FROM imported.raw_sales_data",
+                    "materialize_as": "transformed.sales_copy",
+                },
+            )
+            assert mat.status_code == 200
+            assert mat.json()["materialized"]["short_table"] == "transformed.sales_copy"
+
+            cast = tc.post(
+                f"/datasets/{preamble_ds['id']}/cast",
+                headers=_headers(),
+                json={"column": "amount", "type": "DOUBLE", "lenient": True},
+            )
+            assert cast.status_code == 200
+            assert cast.json()["ok"] is True
+            cast_cols = {c["name"]: c["type"] for c in cast.json()["dataset"]["columns"]}
+            assert cast_cols["amount"] == "DOUBLE"
+    finally:
+        app1.state.session.close()
+
+    app2 = create_app(settings=settings)
+    try:
+        with TestClient(app2) as tc:
+            res = tc.get("/datasets", headers=_headers())
+            assert res.status_code == 200
+            datasets = res.json()["datasets"]
+            by_short = {d["short_table"]: d for d in datasets}
+            names = {d["name"] for d in datasets}
+
+            assert {"raw_sales_data.csv", "region_master.csv", "q4_forecast.xlsx"} <= names
+            assert "imported.preamble" in by_short
+            restored_preamble = by_short["imported.preamble"]
+            assert restored_preamble["name"] == "preamble.csv"
+            assert restored_preamble["source_type"] == "csv"
+            assert restored_preamble["row_count"] == expected_preamble_rows
+            restored_cols = {c["name"]: c["type"] for c in restored_preamble["columns"]}
+            assert restored_cols["amount"] == "DOUBLE"
+
+            assert "transformed.sales_copy" in by_short
+            restored_sales = by_short["transformed.sales_copy"]
+            assert restored_sales["source_type"] == "query"
+            assert restored_sales["row_count"] == expected_sales_rows
+
+            q_preamble = tc.post(
+                "/query",
+                headers=_headers(),
+                json={"sql": "SELECT name, amount FROM imported.preamble ORDER BY name"},
+            )
+            assert q_preamble.status_code == 200
+            stmt = q_preamble.json()["statements"][0]
+            assert stmt["error"] is None
+            assert stmt["rows"] == [["alice", 10.0], ["bob", 20.0]]
+
+            q_sales = tc.post(
+                "/query",
+                headers=_headers(),
+                json={"sql": "SELECT COUNT(*) FROM transformed.sales_copy"},
+            )
+            assert q_sales.status_code == 200
+            stmt_sales = q_sales.json()["statements"][0]
+            assert stmt_sales["error"] is None
+            assert stmt_sales["rows"] == [[expected_sales_rows]]
+    finally:
+        app2.state.session.close()
+
+
+@pytest.mark.parametrize("mode", ["missing", "corrupt"])
+def test_restart_recovers_tables_when_registry_metadata_missing_or_corrupt(tmp_path: Path, mode: str) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    settings = Settings(data_dir=data_dir, seed_dir=SEED_DIR, worker_token=TOKEN)
+
+    app1 = create_app(settings=settings)
+    try:
+        with TestClient(app1) as tc:
+            seed_res = tc.get("/datasets", headers=_headers())
+            assert seed_res.status_code == 200
+            seed_tables = {d["short_table"] for d in seed_res.json()["datasets"]}
+            assert len(seed_tables) == 3
+
+            preamble_ds = _import_preamble(tc, normalize_columns=True, force_text=True)
+            assert preamble_ds["short_table"] == "imported.preamble"
+            expected_preamble_rows = preamble_ds["row_count"]
+            assert expected_preamble_rows == 2
+    finally:
+        app1.state.session.close()
+
+    reg_path = data_dir / "db" / "registry.json"
+    if mode == "missing":
+        reg_path.unlink(missing_ok=True)
+    else:
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        reg_path.write_text("{not valid json", encoding="utf-8")
+
+    app2 = create_app(settings=settings)
+    try:
+        with TestClient(app2) as tc:
+            res = tc.get("/datasets", headers=_headers())
+            assert res.status_code == 200
+            short_tables = {d["short_table"] for d in res.json()["datasets"]}
+            assert seed_tables <= short_tables
+            assert "imported.preamble" in short_tables
+
+            q = tc.post(
+                "/query",
+                headers=_headers(),
+                json={"sql": "SELECT COUNT(*) FROM imported.preamble"},
+            )
+            assert q.status_code == 200
+            stmt = q.json()["statements"][0]
+            assert stmt["error"] is None
+            assert stmt["rows"] == [[expected_preamble_rows]]
+    finally:
+        app2.state.session.close()
+
+
+def test_explicit_reset_restores_seeds_and_persists_across_restart(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    settings = Settings(data_dir=data_dir, seed_dir=SEED_DIR, worker_token=TOKEN)
+    expected_seed_names = {"raw_sales_data.csv", "region_master.csv", "q4_forecast.xlsx"}
+
+    app1 = create_app(settings=settings)
+    try:
+        with TestClient(app1) as tc:
+            _import_preamble(tc, normalize_columns=True, force_text=True)
+            reset = tc.post("/session/reset", headers=_headers())
+            assert reset.status_code == 200
+            reset_datasets = reset.json()["datasets"]
+            assert len(reset_datasets) == 3
+            assert {d["name"] for d in reset_datasets} == expected_seed_names
+    finally:
+        app1.state.session.close()
+
+    app2 = create_app(settings=settings)
+    try:
+        with TestClient(app2) as tc:
+            res = tc.get("/datasets", headers=_headers())
+            assert res.status_code == 200
+            datasets = res.json()["datasets"]
+            assert len(datasets) == 3
+            assert {d["name"] for d in datasets} == expected_seed_names
+            assert all(d["short_table"] != "imported.preamble" for d in datasets)
+    finally:
+        app2.state.session.close()
+
+
+def test_fresh_data_dir_seeds_sample_datasets(tmp_path: Path) -> None:
+    data_dir = tmp_path / "fresh_data"
+    data_dir.mkdir(mode=0o700)
+    settings = Settings(data_dir=data_dir, seed_dir=SEED_DIR, worker_token=TOKEN)
+
+    app = create_app(settings=settings)
+    try:
+        with TestClient(app) as tc:
+            res = tc.get("/datasets", headers=_headers())
+            assert res.status_code == 200
+            datasets = res.json()["datasets"]
+            assert len(datasets) == 3
+            assert {d["name"] for d in datasets} == {
+                "raw_sales_data.csv",
+                "region_master.csv",
+                "q4_forecast.xlsx",
+            }
+    finally:
+        app.state.session.close()

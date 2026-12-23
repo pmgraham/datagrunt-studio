@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
 import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from studio_worker.query_engine import ColumnInfo, QueryEngine
 
@@ -36,10 +39,115 @@ def base_table_name(name: str, sheet: str | None) -> str:
     return table
 
 
+def _short_table_name(table: str) -> str:
+    return ".".join(table.split(".")[1:]) if table.count(".") == 2 else table
+
+
 class SessionRegistry:
-    def __init__(self, engine: QueryEngine):
+    def __init__(self, engine: QueryEngine, metadata_path: Path | None = None):
         self._engine = engine
+        self._metadata_path = metadata_path
         self._datasets: dict[str, Dataset] = {}
+
+    def _save_metadata(self) -> None:
+        if self._metadata_path is None:
+            return
+        parent = self._metadata_path.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self._metadata_path.is_symlink():
+            raise RuntimeError("Refusing to write symlinked registry metadata path.")
+        payload = {
+            "datasets": [
+                {
+                    "id": ds.id,
+                    "name": ds.name,
+                    "source_type": ds.source_type,
+                    "table": ds.table,
+                    "sheet": ds.sheet,
+                    "schema_name": ds.schema_name,
+                }
+                for ds in self._datasets.values()
+            ]
+        }
+        data = json.dumps(payload, indent=2).encode("utf-8")
+        tmp_path = parent / f".{self._metadata_path.name}.{uuid.uuid4().hex}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self._metadata_path)
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _load_metadata(self) -> list[dict[str, Any]]:
+        path = self._metadata_path
+        if path is None or path.is_symlink() or not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return []
+        if not isinstance(raw, dict):
+            return []
+        datasets = raw.get("datasets")
+        if not isinstance(datasets, list):
+            return []
+        return [entry for entry in datasets if isinstance(entry, dict)]
+
+    def _restore_entry(self, entry: dict[str, Any], live: set[str], seen_short: set[str]) -> None:
+        table = entry.get("table")
+        if not isinstance(table, str) or not table:
+            return
+        short = _short_table_name(table)
+        short_no_main = short.removeprefix("main.")
+        if short not in live and short_no_main not in live:
+            return
+        if short in seen_short:
+            return
+        raw_id = entry.get("id")
+        ds_id = raw_id if isinstance(raw_id, str) and raw_id and raw_id not in self._datasets else uuid.uuid4().hex[:12]
+        raw_name = entry.get("name")
+        name = raw_name if isinstance(raw_name, str) and raw_name else short.split(".")[-1]
+        raw_source = entry.get("source_type")
+        source_type = raw_source if isinstance(raw_source, str) and raw_source else "sql"
+        raw_sheet = entry.get("sheet")
+        sheet = raw_sheet if isinstance(raw_sheet, str) else None
+        default_schema = short.split(".")[0] if "." in short else "main"
+        raw_schema = entry.get("schema_name")
+        schema_name = raw_schema if isinstance(raw_schema, str) and raw_schema else default_schema
+        self._datasets[ds_id] = Dataset(
+            id=ds_id,
+            name=name,
+            source_type=source_type,
+            table=table,
+            columns=self._engine.table_schema(table),
+            row_count=self._engine.table_row_count(table),
+            sheet=sheet,
+            schema_name=schema_name,
+        )
+        seen_short.add(short)
+        seen_short.add(short_no_main)
+
+    def restore(self) -> int:
+        self._datasets.clear()
+        self._engine.create_schema("imported")
+        self._engine.create_schema("transformed")
+        live = set(self._engine.list_tables())
+        seen_short: set[str] = set()
+        for entry in self._load_metadata():
+            self._restore_entry(entry, live, seen_short)
+        self.sync_unregistered()
+        self.update_search_path()
+        self._save_metadata()
+        return len(self._datasets)
 
     def _unique_table(self, name: str, sheet: str | None, schema: str = "imported") -> str:
         base = base_table_name(name, sheet)
@@ -70,6 +178,7 @@ class SessionRegistry:
             schema_name=schema_name,
         )
         self._datasets[ds.id] = ds
+        self._save_metadata()
         return ds
 
     def add_from_parquet(
@@ -157,6 +266,7 @@ class SessionRegistry:
 
         updated = dataclasses.replace(ds, table=new_qualified, schema_name=clean_schema)
         self._datasets[dataset_id] = updated
+        self._save_metadata()
         return updated
 
     def remove(self, dataset_id: str) -> bool:
@@ -165,19 +275,23 @@ class SessionRegistry:
             return False
         self._engine.drop_table(ds.table)
         self.update_search_path()
+        self._save_metadata()
         return True
 
     def sync_unregistered(self) -> None:
         """Discover tables created via raw SQL DDL (CREATE TABLE) and drop removed ones."""
         live = set(self._engine.list_tables())
         known_short: set[str] = set()
+        removed = False
         for ds_id, ds in list(self._datasets.items()):
-            short = ".".join(ds.table.split(".")[1:]) if ds.table.count(".") == 2 else ds.table
+            short = _short_table_name(ds.table)
             if short not in live and short.removeprefix("main.") not in live:
                 del self._datasets[ds_id]
+                removed = True
             else:
                 known_short.add(short)
                 known_short.add(short.removeprefix("main."))
+        added = False
         for tbl in sorted(live):
             if tbl in known_short or f"main.{tbl}" in known_short:
                 continue
@@ -187,6 +301,9 @@ class SessionRegistry:
                 schema_name, short_name = "main", tbl
             qualified = f"{self._engine.catalog}.{schema_name}.{short_name}"
             self._register(short_name, "sql", qualified, None, schema_name)
+            added = True
+        if removed and not added:
+            self._save_metadata()
 
     def update_search_path(self) -> None:
         schemas = ["main", "imported", "transformed"]
@@ -202,3 +319,4 @@ class SessionRegistry:
         self._engine.create_schema("imported")
         self._engine.create_schema("transformed")
         self.update_search_path()
+        self._save_metadata()
