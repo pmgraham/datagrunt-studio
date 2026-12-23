@@ -30,7 +30,7 @@ class StudioSession:
             self.db_dir / "session.duckdb",
             allowed_dirs=(self.parquet_dir, self.export_dir, self.notebook_data_dir),
         )
-        self._registry = SessionRegistry(self._engine)
+        self._registry = SessionRegistry(self._engine, metadata_path=self.db_dir / "registry.json")
         self.pdfs = PDFRegistry()
         self._seeded = False
 
@@ -38,7 +38,10 @@ class StudioSession:
         if not self._seeded:
             self._seeded = True
             try:
-                self.seed()
+                if self._engine.list_tables():
+                    self._registry.restore()
+                else:
+                    self.seed()
             except Exception:
                 self._seeded = False
                 raise
