@@ -162,6 +162,7 @@ func (s *Server) handleConfirmImport(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusBadRequest, ui.ResultsPanel(ui.ResultsVM{ErrorMessage: safeErrorMessage(err, "Import failed")}))
 		return
 	}
+	s.syncNotebooksIfEnabled(ctx)
 
 	activeID := ""
 	var selected *worker.Dataset
@@ -282,6 +283,7 @@ func (s *Server) handleDeleteDataset(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	s.syncNotebooksIfEnabled(ctx)
 	s.setToastTrigger(w, "Dataset dropped", "info", nil)
 	s.render(w, r, http.StatusOK, ui.DatasetRail(datasets, "", false))
 }
@@ -309,6 +311,7 @@ func (s *Server) handleCastColumn(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	s.syncNotebooksIfEnabled(ctx)
 	msg := fmt.Sprintf("Cast %s to %s", col, targetType)
 	if res.NulledCount > 0 {
 		msg = fmt.Sprintf("Cast %s to %s (%d value(s) nulled)", col, targetType, res.NulledCount)

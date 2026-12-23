@@ -1,6 +1,7 @@
 package sqlgen_test
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,27 +26,49 @@ func compileCheckPython(t *testing.T, source string) {
 	}
 }
 
+func findMarimoPython(t *testing.T) string {
+	t.Helper()
+	candidates := []string{}
+	venvPy := filepath.Join("..", "..", "worker", ".venv", "bin", "python")
+	if abs, err := filepath.Abs(venvPy); err == nil {
+		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
+			candidates = append(candidates, abs)
+		}
+	}
+	if sysPy, err := exec.LookPath("python3"); err == nil {
+		candidates = append(candidates, sysPy)
+	}
+	for _, py := range candidates {
+		cmd := exec.Command(py, "-c", "import duckdb, marimo")
+		if err := cmd.Run(); err == nil {
+			return py
+		}
+	}
+	t.Skipf("no python interpreter with duckdb and marimo available (checked %v)", candidates)
+	return ""
+}
+
 func TestBuildMarimoNotebookStructureAndMultipleSchemas(t *testing.T) {
 	datasets := []sqlgen.SyncedDatasetRef{
 		{
 			ShortTable:   "imported.raw_sales_data",
 			SchemaName:   "imported",
 			TableName:    "raw_sales_data",
-			RelativePath: "datasets/imported/raw_sales_data.parquet",
+			RelativePath: "_studio_data/imported/raw_sales_data.parquet",
 			RowCount:     120,
 		},
 		{
 			ShortTable:   "imported.region_master",
 			SchemaName:   "imported",
 			TableName:    "region_master",
-			RelativePath: "datasets/imported/region_master.parquet",
+			RelativePath: "_studio_data/imported/region_master.parquet",
 			RowCount:     5,
 		},
 		{
 			ShortTable:   "analytics.monthly_summary",
 			SchemaName:   "analytics",
 			TableName:    "monthly_summary",
-			RelativePath: "datasets/analytics/monthly_summary.parquet",
+			RelativePath: "_studio_data/analytics/monthly_summary.parquet",
 			RowCount:     12,
 		},
 	}
@@ -63,29 +86,35 @@ func TestBuildMarimoNotebookStructureAndMultipleSchemas(t *testing.T) {
 	if !strings.Contains(nb, `app = marimo.App(width="medium")`) {
 		t.Fatalf("missing marimo.App declaration:\n%s", nb)
 	}
-	if count := strings.Count(nb, `CREATE SCHEMA IF NOT EXISTS imported`); count != 1 {
-		t.Fatalf("expected exactly 1 CREATE SCHEMA for imported, got %d:\n%s", count, nb)
+	if !strings.Contains(nb, "mo.watch.file") {
+		t.Fatalf("expected Cell 1 to watch manifest via mo.watch.file:\n%s", nb)
 	}
-	if count := strings.Count(nb, `CREATE SCHEMA IF NOT EXISTS analytics`); count != 1 {
-		t.Fatalf("expected exactly 1 CREATE SCHEMA for analytics, got %d:\n%s", count, nb)
+	if !strings.Contains(nb, "_studio_data") || !strings.Contains(nb, "manifest.json") {
+		t.Fatalf("expected notebook to reference _studio_data and manifest.json:\n%s", nb)
 	}
-	if !strings.Contains(nb, `CREATE OR REPLACE VIEW imported.raw_sales_data AS SELECT * FROM read_parquet('`) {
-		t.Fatalf("missing view creation for imported.raw_sales_data:\n%s", nb)
+	if strings.Contains(nb, "CREATE OR REPLACE VIEW imported.raw_sales_data") {
+		t.Fatalf("notebook must not hardcode static view for imported.raw_sales_data:\n%s", nb)
 	}
-	if !strings.Contains(nb, `CREATE OR REPLACE VIEW analytics.monthly_summary AS SELECT * FROM read_parquet('`) {
-		t.Fatalf("missing view creation for analytics.monthly_summary:\n%s", nb)
+	if strings.Contains(nb, "CREATE OR REPLACE VIEW analytics.monthly_summary") {
+		t.Fatalf("notebook must not hardcode static view for analytics.monthly_summary:\n%s", nb)
 	}
-	if !strings.Contains(nb, "return (Path, duckdb, mo, pl)") {
+	if strings.Contains(nb, "CREATE SCHEMA IF NOT EXISTS imported") || strings.Contains(nb, "CREATE SCHEMA IF NOT EXISTS analytics") {
+		t.Fatalf("notebook must not hardcode static CREATE SCHEMA statements:\n%s", nb)
+	}
+	if !strings.Contains(nb, "return (Path, duckdb, json, mo, pl, studio_manifest)") {
 		t.Fatalf("missing cell 1 return tuple:\n%s", nb)
 	}
-	if !strings.Contains(nb, "def _(Path, duckdb, mo):") || !strings.Contains(nb, "return (con,)") {
+	if !strings.Contains(nb, "def _(Path, duckdb, json, mo, studio_manifest):") || !strings.Contains(nb, "return (con,)") {
 		t.Fatalf("missing cell 2 signature/return:\n%s", nb)
+	}
+	if !strings.Contains(nb, "_manifest_path = Path(studio_manifest())") {
+		t.Fatalf("missing manifest path resolution in cell 2:\n%s", nb)
 	}
 	if !strings.Contains(nb, "def _(con, mo):") || !strings.Contains(nb, "return (df,)") {
 		t.Fatalf("missing cell 3 signature/return:\n%s", nb)
 	}
-	if !strings.Contains(nb, "mo.md(") || !strings.Contains(nb, "`imported.raw_sales_data`") {
-		t.Fatalf("missing markdown dataset summary:\n%s", nb)
+	if !strings.Contains(nb, "mo.md(") || !strings.Contains(nb, "### Available datasets") || !strings.Contains(nb, "No datasets synced yet.") {
+		t.Fatalf("missing dynamic markdown dataset summary / empty fallback:\n%s", nb)
 	}
 	if !strings.HasSuffix(nb, "if __name__ == \"__main__\":\n    app.run()\n") {
 		t.Fatalf("missing standard marimo footer:\n%s", nb)
@@ -182,5 +211,192 @@ func TestBuildMarimoNotebookEmptyDefaults(t *testing.T) {
 			t.Fatalf("expected quoted first table in default query:\n%s", nb)
 		}
 		compileCheckPython(t, nb)
+	})
+}
+
+func TestBuildMarimoNotebookRuntimeDynamicManifest(t *testing.T) {
+	pyBin := findMarimoPython(t)
+
+	initial := []sqlgen.SyncedDatasetRef{
+		{
+			ShortTable:   "imported.initial_tbl",
+			SchemaName:   "imported",
+			TableName:    "initial_tbl",
+			RelativePath: "_studio_data/imported/initial_tbl.parquet",
+			RowCount:     1,
+		},
+	}
+	// Pass SELECT 1 so Cell 3 runs cleanly even though initial_tbl does not exist on disk.
+	nb := sqlgen.BuildMarimoNotebook(initial, "SELECT 1")
+
+	t.Run("loads_added_hostile_and_blocks_traversal_and_passes_marimo_check", func(t *testing.T) {
+		root := t.TempDir()
+		nbDir := filepath.Join(root, "a", "notebooks")
+		dataDir := filepath.Join(nbDir, "_studio_data")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatalf("mkdir dataDir: %v", err)
+		}
+
+		nbPath := filepath.Join(nbDir, "nb.py")
+		if err := os.WriteFile(nbPath, []byte(nb), 0o600); err != nil {
+			t.Fatalf("write notebook: %v", err)
+		}
+
+		// Create real Parquet files AFTER notebook generation, including one outside _studio_data/.
+		setupPy := `
+import sys
+from pathlib import Path
+import duckdb
+
+root = Path(sys.argv[1])
+data_dir = root / "a" / "notebooks" / "_studio_data"
+
+def write_pq(path: Path, sql: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    escaped = path.as_posix().replace("'", "''")
+    con.execute(f"COPY ({sql}) TO '{escaped}' (FORMAT PARQUET)")
+    con.close()
+
+write_pq(data_dir / "imported" / "added_after.parquet", "SELECT 1 AS id, 'alpha' AS label UNION ALL SELECT 2, 'beta'")
+write_pq(data_dir / "analytics" / "second_schema_tbl.parquet", "SELECT 42 AS metric")
+write_pq(data_dir / "odd'schema" / "tbl_1.parquet", "SELECT 7 AS id, 'quoted' AS label")
+write_pq(root / "escape.parquet", "SELECT 999 AS secret")
+`
+		if out, err := exec.Command(pyBin, "-c", setupPy, root).CombinedOutput(); err != nil {
+			t.Fatalf("create parquet fixtures failed: %v\noutput:\n%s", err, string(out))
+		}
+
+		manifest := map[string]any{
+			"datasets": []map[string]any{
+				{
+					"short_table":   "imported.added_after",
+					"schema_name":   "imported",
+					"table_name":    "added_after",
+					"relative_path": "_studio_data/imported/added_after.parquet",
+					"row_count":     2,
+				},
+				{
+					"short_table":   "analytics.second_schema_tbl",
+					"schema_name":   "analytics",
+					"table_name":    "second_schema_tbl",
+					"relative_path": "_studio_data/analytics/second_schema_tbl.parquet",
+					"row_count":     1,
+				},
+				{
+					"short_table":   `odd schema.tbl "1"`,
+					"schema_name":   "odd schema",
+					"table_name":    `tbl "1"`,
+					"relative_path": "_studio_data/odd'schema/tbl_1.parquet",
+					"row_count":     1,
+				},
+				{
+					"short_table":   "imported.escaped_tbl",
+					"schema_name":   "imported",
+					"table_name":    "escaped_tbl",
+					"relative_path": "../../escape.parquet",
+					"row_count":     1,
+				},
+			},
+		}
+		rawManifest, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dataDir, "manifest.json"), rawManifest, 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+
+		verifyPy := `
+import importlib.util
+import sys
+
+nb_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("studio_nb", nb_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+outputs, defs = mod.app.run()
+con = defs["con"]
+
+rows1 = con.execute("SELECT id, label FROM imported.added_after ORDER BY id").fetchall()
+assert rows1 == [(1, "alpha"), (2, "beta")], f"unexpected added_after rows: {rows1!r}"
+
+rows2 = con.execute("SELECT metric FROM analytics.second_schema_tbl").fetchall()
+assert rows2 == [(42,)], f"unexpected second_schema_tbl rows: {rows2!r}"
+
+rows3 = con.execute('SELECT id, label FROM "odd schema"."tbl ""1"""').fetchall()
+assert rows3 == [(7, "quoted")], f"unexpected hostile table rows: {rows3!r}"
+
+try:
+    bad = con.execute("SELECT * FROM imported.escaped_tbl").fetchall()
+except Exception:
+    pass
+else:
+    raise AssertionError(f"path traversal entry was mounted as a view: {bad!r}")
+`
+		if out, err := exec.Command(pyBin, "-c", verifyPy, nbPath).CombinedOutput(); err != nil {
+			t.Fatalf("notebook runtime verification failed: %v\noutput:\n%s\nsource:\n%s", err, string(out), nb)
+		}
+
+		checkOut, checkErr := exec.Command(pyBin, "-m", "marimo", "check", nbPath).CombinedOutput()
+		if len(checkOut) > 0 {
+			t.Logf("marimo check output:\n%s", string(checkOut))
+		}
+		if checkErr != nil {
+			t.Fatalf("marimo check failed: %v\noutput:\n%s", checkErr, string(checkOut))
+		}
+	})
+
+	t.Run("missing_manifest_degrades_gracefully", func(t *testing.T) {
+		nbDir := t.TempDir()
+		nbPath := filepath.Join(nbDir, "nb.py")
+		if err := os.WriteFile(nbPath, []byte(nb), 0o600); err != nil {
+			t.Fatalf("write notebook: %v", err)
+		}
+
+		verifyPy := `
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("studio_nb_missing", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+outputs, defs = mod.app.run()
+con = defs["con"]
+assert con.execute("SELECT 1").fetchall() == [(1,)]
+`
+		if out, err := exec.Command(pyBin, "-c", verifyPy, nbPath).CombinedOutput(); err != nil {
+			t.Fatalf("missing manifest runtime failed: %v\noutput:\n%s\nsource:\n%s", err, string(out), nb)
+		}
+	})
+
+	t.Run("corrupt_manifest_degrades_gracefully", func(t *testing.T) {
+		nbDir := t.TempDir()
+		dataDir := filepath.Join(nbDir, "_studio_data")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatalf("mkdir dataDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dataDir, "manifest.json"), []byte("{not valid json"), 0o600); err != nil {
+			t.Fatalf("write corrupt manifest: %v", err)
+		}
+		nbPath := filepath.Join(nbDir, "nb.py")
+		if err := os.WriteFile(nbPath, []byte(nb), 0o600); err != nil {
+			t.Fatalf("write notebook: %v", err)
+		}
+
+		verifyPy := `
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("studio_nb_corrupt", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+outputs, defs = mod.app.run()
+con = defs["con"]
+assert con.execute("SELECT 1").fetchall() == [(1,)]
+`
+		if out, err := exec.Command(pyBin, "-c", verifyPy, nbPath).CombinedOutput(); err != nil {
+			t.Fatalf("corrupt manifest runtime failed: %v\noutput:\n%s\nsource:\n%s", err, string(out), nb)
+		}
 	})
 }

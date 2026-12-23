@@ -36,6 +36,7 @@ type fakeWorker struct {
 	stagedColumnsNormalized []string
 	exportFilename          string
 	pdfExportFilename       string
+	syncParquetCalls        int
 }
 
 func (f *fakeWorker) Health(_ context.Context) (worker.HealthInfo, error) {
@@ -104,6 +105,20 @@ func (f *fakeWorker) MoveSchema(_ context.Context, _ string, _ string) ([]worker
 }
 
 func (f *fakeWorker) RunQuery(_ context.Context, req worker.QueryRequest) (worker.QueryResponse, error) {
+	var materialized *worker.Dataset
+	if req.MaterializeAs != nil && strings.TrimSpace(*req.MaterializeAs) != "" {
+		name := strings.TrimSpace(*req.MaterializeAs)
+		materialized = &worker.Dataset{
+			ID:         "mat1",
+			Name:       name,
+			SourceType: "query",
+			Table:      "session.derived." + name,
+			ShortTable: "derived." + name,
+			Columns:    []worker.Column{{Name: "id", Type: "INTEGER"}, {Name: "sku", Type: "VARCHAR"}},
+			RowCount:   1,
+			SchemaName: "derived",
+		}
+	}
 	return worker.QueryResponse{
 		DurationMS: 2.5,
 		Statements: []worker.QueryStatement{{
@@ -113,7 +128,8 @@ func (f *fakeWorker) RunQuery(_ context.Context, req worker.QueryRequest) (worke
 			Rows:         [][]any{{1, "<script>alert(1)</script>"}},
 			HasResultSet: true,
 		}},
-		Datasets: f.datasets,
+		Datasets:     f.datasets,
+		Materialized: materialized,
 	}, nil
 }
 
@@ -264,6 +280,7 @@ func (f *fakeWorker) RationalizePDF(_ context.Context, _ string, req worker.Rati
 }
 
 func (f *fakeWorker) SyncDatasetsParquet(_ context.Context) (worker.SyncParquetResponse, error) {
+	f.syncParquetCalls++
 	items := make([]worker.SyncedDataset, 0, len(f.datasets))
 	for _, ds := range f.datasets {
 		tbl := ds.ShortTable
@@ -1486,4 +1503,160 @@ func TestNotebooksCreateSelectDeleteAndValidation(t *testing.T) {
 	if body := delRec.Body.String(); !strings.Contains(body, `id="notebooks-rail"`) || !strings.Contains(body, "second.py") {
 		t.Fatalf("expected OOB rail with remaining second.py")
 	}
+}
+
+func TestNotebookSyncOnMutations(t *testing.T) {
+	newMutationServer := func(marimoEnabled bool) (*web.Server, *fakeWorker, *http.Cookie) {
+		notebooksDir := t.TempDir()
+		_ = os.Chmod(notebooksDir, 0o700)
+		dataDir := t.TempDir()
+		_ = os.Chmod(dataDir, 0o700)
+
+		fw := &fakeWorker{
+			datasets: []worker.Dataset{{
+				ID:         "ds1",
+				Name:       "raw_sales_data.csv",
+				SourceType: "csv",
+				Table:      "session.imported.raw_sales_data",
+				ShortTable: "imported.raw_sales_data",
+				Columns:    []worker.Column{{Name: "id", Type: "INTEGER"}, {Name: "sku", Type: "VARCHAR"}},
+				RowCount:   1,
+				SchemaName: "imported",
+			}},
+		}
+		cfg := config.Config{
+			Host:                 "127.0.0.1",
+			Port:                 3000,
+			DataDir:              dataDir,
+			NotebooksDir:         notebooksDir,
+			MarimoEnabled:        marimoEnabled,
+			MarimoStartupTimeout: 5 * time.Second,
+			MaxUploadBytes:       10 * 1024 * 1024,
+			QueryTimeout:         5 * time.Second,
+			IngestTimeout:        10 * time.Second,
+		}
+		var opts []web.ServerOption
+		if marimoEnabled {
+			opts = append(opts, web.WithMarimo(&fakeMarimo{}))
+		}
+		srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)), opts...)
+		homeRec := httptest.NewRecorder()
+		srv.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+		if homeRec.Code != http.StatusOK {
+			t.Fatalf("GET / expected 200, got %d", homeRec.Code)
+		}
+		return srv, fw, homeRec.Result().Cookies()[0]
+	}
+
+	cases := []struct {
+		name      string
+		method    string
+		path      string
+		form      url.Values
+		wantSyncs int
+	}{
+		{
+			name:   "confirm_import",
+			method: http.MethodPost,
+			path:   "/datasets/confirm",
+			form: url.Values{
+				"staged_id":    {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+				"filename":     {"sales.csv"},
+				"skip_rows_0":  {"0"},
+				"has_header_0": {"true"},
+				"normalize_0":  {"true"},
+			},
+			wantSyncs: 1,
+		},
+		{
+			name:      "delete_dataset",
+			method:    http.MethodDelete,
+			path:      "/datasets/ds1",
+			wantSyncs: 1,
+		},
+		{
+			name:   "cast_column",
+			method: http.MethodPost,
+			path:   "/datasets/ds1/cast",
+			form: url.Values{
+				"column": {"id"},
+				"type":   {"BIGINT"},
+			},
+			wantSyncs: 1,
+		},
+		{
+			name:      "session_reset",
+			method:    http.MethodPost,
+			path:      "/session/reset",
+			wantSyncs: 1,
+		},
+		{
+			name:   "query_run_materialized",
+			method: http.MethodPost,
+			path:   "/query/run",
+			form: url.Values{
+				"sql":            {"SELECT * FROM imported.raw_sales_data"},
+				"materialize_as": {"sales_copy"},
+			},
+			wantSyncs: 1,
+		},
+		{
+			name:   "query_run_plain",
+			method: http.MethodPost,
+			path:   "/query/run",
+			form: url.Values{
+				"sql": {"SELECT * FROM imported.raw_sales_data"},
+			},
+			wantSyncs: 0,
+		},
+	}
+
+	send := func(srv *web.Server, csrfCookie *http.Cookie, method, path string, form url.Values) *httptest.ResponseRecorder {
+		var body io.Reader
+		if form != nil {
+			body = strings.NewReader(form.Encode())
+		}
+		req := httptest.NewRequest(method, testOrigin+path, body)
+		if form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("marimo_enabled", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, fw, csrfCookie := newMutationServer(true)
+				rec := send(srv, csrfCookie, tc.method, tc.path, tc.form)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s %s expected 200, got %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+				}
+				if fw.syncParquetCalls != tc.wantSyncs {
+					t.Fatalf("expected SyncDatasetsParquet calls=%d, got %d", tc.wantSyncs, fw.syncParquetCalls)
+				}
+				if strings.Contains(rec.Body.String(), `id="notebooks-rail"`) {
+					t.Fatalf("non-notebook handler %s %s must not swap #notebooks-rail OOB", tc.method, tc.path)
+				}
+			})
+		}
+	})
+
+	t.Run("marimo_disabled", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, fw, csrfCookie := newMutationServer(false)
+				rec := send(srv, csrfCookie, tc.method, tc.path, tc.form)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s %s expected 200, got %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+				}
+				if fw.syncParquetCalls != 0 {
+					t.Fatalf("expected SyncDatasetsParquet calls=0 when marimo is disabled, got %d", fw.syncParquetCalls)
+				}
+			})
+		}
+	})
 }

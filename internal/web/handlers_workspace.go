@@ -44,6 +44,7 @@ func (s *Server) handleSessionReset(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	s.syncNotebooksIfEnabled(ctx)
 	vm, err := s.buildPageVM(ctx)
 	if err != nil {
 		http.Error(w, "Failed to reload workspace after reset", http.StatusInternalServerError)

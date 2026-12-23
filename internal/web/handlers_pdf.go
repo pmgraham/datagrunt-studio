@@ -211,6 +211,7 @@ func (s *Server) handleExtractPDF(w http.ResponseWriter, r *http.Request) {
 		s.render(w, r, http.StatusBadRequest, ui.PDFDetailPanel(pdfVM))
 		return
 	}
+	s.syncNotebooksIfEnabled(ctx)
 
 	doc := resp.Document
 	pdfVM := s.defaultPDFVM(resp.Documents, &doc, "pages", resp.Providers)
@@ -266,6 +267,7 @@ func (s *Server) handleDeletePDF(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	s.syncNotebooksIfEnabled(ctx)
 
 	var active *worker.PDFDocumentDetail
 	if len(resp.Documents) > 0 {
@@ -365,6 +367,7 @@ func (s *Server) handleIngestPDFTable(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	s.syncNotebooksIfEnabled(ctx)
 	s.setToastTrigger(w, fmt.Sprintf("Loaded table into DuckDB as %s (%d rows)", resp.Dataset.ShortTable, resp.Dataset.RowCount), "info", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -557,6 +560,7 @@ func (s *Server) handleRationalizePDF(w http.ResponseWriter, r *http.Request) {
 
 	toastMsg := fmt.Sprintf("Rationalized %d records", resp.Result.RecordCount)
 	if resp.Dataset != nil {
+		s.syncNotebooksIfEnabled(ctx)
 		toastMsg = fmt.Sprintf("Rationalized %d records into %s", resp.Result.RecordCount, resp.Dataset.ShortTable)
 	}
 	s.setToastTrigger(w, toastMsg, "info", nil)
