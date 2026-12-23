@@ -80,6 +80,17 @@ _SCRUBBED_ENV_VARS: Final[tuple[str, ...]] = (
     "SITE_APP_PRIVATE_KEY",
     "GIT_CONFIG_COUNT",
 )
+_SNAPSHOT_SCRUBBED_ENV_VARS: Final[tuple[str, ...]] = _SCRUBBED_ENV_VARS + (
+    "GEMINI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OLLAMA_HOST",
+    "USE_VERTEX",
+    "GCP_PROJECT",
+    "GCP_LOCATION",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+)
 _TOOL_PATH_ARG_KEYS: Final[tuple[str, ...]] = (
     "path",
     "file_path",
@@ -1272,6 +1283,18 @@ def _clean_uv_env() -> dict[str, str]:
     return env
 
 
+def _clean_snapshot_env() -> dict[str, str]:
+    """Return a copy of os.environ stripped of virtualenv, repo tokens, git auth, and AI provider credentials."""
+    with _ENV_LOCK:
+        env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    for key in _SNAPSHOT_SCRUBBED_ENV_VARS:
+        env.pop(key, None)
+    for key in [k for k in env if k.startswith("GIT_CONFIG_")]:
+        env.pop(key, None)
+    return env
+
+
 def _ensure_worker_venv(worker_dir: Path, errors: list[str]) -> tuple[Path | None, Path | None]:
     venv_pytest = worker_dir / ".venv" / "bin" / "pytest"
     venv_ruff = worker_dir / ".venv" / "bin" / "ruff"
@@ -1280,7 +1303,7 @@ def _ensure_worker_venv(worker_dir: Path, errors: list[str]) -> tuple[Path | Non
 
     uv_bin = shutil.which("uv")
     if uv_bin is not None and (worker_dir / "pyproject.toml").is_file():
-        uv_env = _clean_uv_env()
+        uv_env = _clean_snapshot_env()
         rc, _, err = run_command(
             [uv_bin, "sync", "--extra", "dev", "--offline"],
             cwd=worker_dir,
@@ -1304,9 +1327,9 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
     """Run Go vet/test, Python pytest/ruff, and optional isolated loopback smoke test."""
     resolved_repo = Path(repo_dir).resolve()
     errors: list[str] = []
-    clean_env = _clean_uv_env()
+    clean_env = _clean_snapshot_env()
 
-    rc_sha, commit_sha, _ = run_command(["git", "rev-parse", "HEAD"], cwd=resolved_repo)
+    rc_sha, commit_sha, _ = run_command(["git", "rev-parse", "HEAD"], cwd=resolved_repo, env=clean_env)
     if rc_sha != 0 or not commit_sha:
         commit_sha = "unknown"
 
@@ -1408,7 +1431,7 @@ def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> V
                 errors.append(f"go build failed before smoke test: {err_build}")
             else:
                 smoke_port = _allocate_loopback_port()
-                smoke_env = _clean_uv_env()
+                smoke_env = _clean_snapshot_env()
                 smoke_env["SMOKE_PORT"] = str(smoke_port)
                 rc_smoke, out_smoke, err_smoke = run_command(
                     [str(smoke_script)],
