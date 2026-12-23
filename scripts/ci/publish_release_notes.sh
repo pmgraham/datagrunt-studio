@@ -6,6 +6,8 @@ readonly REPO_DIR="${REPO_DIR:-datagrunt-studio}"
 readonly SITE_DIR="${SITE_DIR:-datagrunt-site}"
 readonly EVENT_BEFORE="${EVENT_BEFORE:-}"
 readonly SITE_TOKEN="${SITE_TOKEN:-}"
+readonly BOT_NAME="github-actions[bot]"
+readonly BOT_EMAIL="github-actions[bot]@users.noreply.github.com"
 
 resolve_refs() {
   SHORT_SHA="$(git -C "$REPO_DIR" rev-parse --short=7 HEAD)"
@@ -82,12 +84,15 @@ commit_and_push_site() {
   git -C "$SITE_DIR" add content/
   if ! git -C "$SITE_DIR" diff-index --quiet HEAD; then
     git -C "$SITE_DIR" \
-      -c user.name="github-actions[bot]" \
-      -c user.email="github-actions[bot]@users.noreply.github.com" \
+      -c user.name="$BOT_NAME" \
+      -c user.email="$BOT_EMAIL" \
       commit -m "docs(studio): release notes for commit ${SHORT_SHA}"
   fi
   if ! git -C "$SITE_DIR" push origin main; then
-    git -C "$SITE_DIR" pull --rebase origin main
+    git -C "$SITE_DIR" \
+      -c user.name="$BOT_NAME" \
+      -c user.email="$BOT_EMAIL" \
+      pull --rebase origin main
     git -C "$SITE_DIR" push origin main
   fi
 }
