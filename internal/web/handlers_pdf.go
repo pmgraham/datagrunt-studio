@@ -94,6 +94,7 @@ func (s *Server) handleWorkspaceTabular(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	vm.WorkspaceMode = "tabular"
+	s.setHXTrigger(w, map[string]any{"studio:hide-notebooks": true})
 	s.render(w, r, http.StatusOK, ui.WorkspaceMain(vm), ui.WorkspaceModeNav("tabular", true))
 }
 
@@ -117,6 +118,7 @@ func (s *Server) handleWorkspacePDF(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pdfVM := s.defaultPDFVM(listResp.Documents, active, "pages", listResp.Providers)
+	s.setHXTrigger(w, map[string]any{"studio:hide-notebooks": true})
 	s.render(w, r, http.StatusOK, ui.PDFWorkspace(pdfVM), ui.WorkspaceModeNav("pdf", true))
 }
 
@@ -609,5 +611,6 @@ func (s *Server) handleOpenPDFTableInSQL(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	s.setHXTrigger(w, map[string]any{"studio:hide-notebooks": true})
 	s.render(w, r, http.StatusOK, ui.WorkspaceMain(vm), ui.WorkspaceModeNav("tabular", true))
 }

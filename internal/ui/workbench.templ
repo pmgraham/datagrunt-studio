@@ -268,14 +268,26 @@ templ pythonTab(vm WorkbenchVM) {
 		<input type="hidden" id="sql-editor" name="sql" value={ vm.SQL }/>
 		<div class="flex items-center justify-between">
 			<span class="text-xs text-ink-secondary">Reproducible Datagrunt + DuckDB Python script</span>
-			<button
-				type="button"
-				data-action="copy-target"
-				data-target="python-code-block"
-				class="px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
-			>
-				Copy Python
-			</button>
+			<div class="flex items-center gap-1.5">
+				<button
+					type="button"
+					hx-post="/notebooks-control/open-sql"
+					hx-include="#sql-editor"
+					hx-swap="none"
+					hx-indicator="#query-spinner"
+					class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+				>
+					Open in Marimo
+				</button>
+				<button
+					type="button"
+					data-action="copy-target"
+					data-target="python-code-block"
+					class="px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer"
+				>
+					Copy Python
+				</button>
+			</div>
 		</div>
 		<pre id="python-code-block" class="p-3 rounded-lg border border-strong bg-canvas text-xs font-mono-code text-ink overflow-x-auto max-h-40 studio-scroll select-text"><code>{ vm.PythonCode }</code></pre>
 	</div>

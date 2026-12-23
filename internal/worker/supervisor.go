@@ -146,6 +146,9 @@ func BuildWorkerEnv(hostEnv []string, cfg config.Config, token string) []string 
 		"STUDIO_WORKER_TOKEN="+token,
 		fmt.Sprintf("STUDIO_MAX_UPLOAD_MB=%d", max(1, cfg.MaxUploadBytes/(1024*1024))),
 	)
+	if cfg.NotebooksDir != "" {
+		env = append(env, "STUDIO_NOTEBOOKS_DIR="+cfg.NotebooksDir)
+	}
 	return env
 }
 

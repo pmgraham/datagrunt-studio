@@ -41,6 +41,7 @@ type Client interface {
 	PageQuery(ctx context.Context, req PageRequest) (PageResponse, error)
 	Export(ctx context.Context, req ExportRequest) (*ExportStream, error)
 	ResetSession(ctx context.Context) ([]Dataset, error)
+	SyncDatasetsParquet(ctx context.Context) (SyncParquetResponse, error)
 
 	ListPDFs(ctx context.Context) (PDFListResponse, error)
 	GetPDF(ctx context.Context, docID string) (PDFDetailResponse, error)
@@ -298,6 +299,12 @@ func (c *HTTPClient) ResetSession(ctx context.Context) ([]Dataset, error) {
 	}
 	err := c.doJSON(ctx, http.MethodPost, "/session/reset", nil, &out)
 	return out.Datasets, err
+}
+
+func (c *HTTPClient) SyncDatasetsParquet(ctx context.Context) (SyncParquetResponse, error) {
+	var out SyncParquetResponse
+	err := c.doJSON(ctx, http.MethodPost, "/datasets/sync-parquet", nil, &out)
+	return out, err
 }
 
 func (c *HTTPClient) ListPDFs(ctx context.Context) (PDFListResponse, error) {

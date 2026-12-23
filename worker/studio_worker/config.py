@@ -17,6 +17,7 @@ DEFAULT_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB
 class Settings:
     data_dir: Path
     seed_dir: Path
+    notebooks_dir: Path | None = None
     worker_token: str = ""
     result_row_cap: int = 200
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
@@ -85,10 +86,20 @@ def load_settings() -> Settings:
     configured = os.environ.get("STUDIO_DATA_DIR")
     data_dir = Path(configured).resolve() if configured else default_data_dir().resolve()
     ensure_private_dir(data_dir, strict_ownership=configured is None)
+    configured_nb = os.environ.get("STUDIO_NOTEBOOKS_DIR")
+    if configured_nb:
+        raw_nb = Path(configured_nb)
+        if raw_nb.is_symlink():
+            raise RuntimeError(f"Refusing to use symlinked data directory {raw_nb}.")
+        notebooks_dir = raw_nb.resolve()
+    else:
+        notebooks_dir = data_dir / "notebooks"
+    ensure_private_dir(notebooks_dir, strict_ownership=configured_nb is None)
     max_mb = _parse_int_env("STUDIO_MAX_UPLOAD_MB", 100, minimum=1)
     return Settings(
         data_dir=data_dir,
         seed_dir=default_seed_dir(),
+        notebooks_dir=notebooks_dir,
         worker_token=os.environ.pop("STUDIO_WORKER_TOKEN", "").strip(),
         result_row_cap=_parse_int_env("STUDIO_RESULT_ROW_CAP", 200, minimum=1),
         max_upload_bytes=max_mb * 1024 * 1024,

@@ -114,6 +114,7 @@ func TestBuildWorkerEnvAllowlistStripsSecrets(t *testing.T) {
 
 	cfg := config.Config{
 		DataDir:        "/var/lib/studio/data",
+		NotebooksDir:   "/var/lib/studio/data/notebooks",
 		SeedDir:        "/var/lib/studio/seed",
 		MaxUploadBytes: 50 * 1024 * 1024,
 	}
@@ -153,6 +154,7 @@ func TestBuildWorkerEnvAllowlistStripsSecrets(t *testing.T) {
 		"SSL_CERT_FILE":        "/etc/ssl/certs/ca.pem",
 		"SSL_CERT_DIR":         "/etc/ssl/certs",
 		"STUDIO_DATA_DIR":      "/var/lib/studio/data",
+		"STUDIO_NOTEBOOKS_DIR": "/var/lib/studio/data/notebooks",
 		"STUDIO_SEED_DIR":      "/var/lib/studio/seed",
 		"STUDIO_WORKER_TOKEN":  "fresh-worker-token",
 		"STUDIO_MAX_UPLOAD_MB": "50",

@@ -202,15 +202,15 @@ func FormatCount(n int) string {
 
 // WorkbenchVM holds state for rendering the tabbed workbench panel.
 type WorkbenchVM struct {
-	ActiveTab    string // sql, clean, join, python
-	SQL          string
-	Datasets     []worker.Dataset
-	SelectedID   string
-	CleanTable   string
-	JoinLeft     string
-	JoinRight    string
-	PythonCode   string
-	CastTypes    []string
+	ActiveTab  string // sql, clean, join, python
+	SQL        string
+	Datasets   []worker.Dataset
+	SelectedID string
+	CleanTable string
+	JoinLeft   string
+	JoinRight  string
+	PythonCode string
+	CastTypes  []string
 }
 
 // ResultsVM holds state for rendering the results grid and pagination toolbar.
@@ -232,16 +232,31 @@ type ResultsVM struct {
 	ExportName    string
 }
 
+// NotebookItem represents one marimo .py notebook file in Studio's notebooks directory.
+type NotebookItem struct {
+	Name    string
+	ModTime string
+}
+
+// NotebooksVM holds state for rendering the Studio Notebooks sidebar rail.
+type NotebooksVM struct {
+	Notebooks      []NotebookItem
+	ActiveFile     string
+	SyncedDatasets []worker.SyncedDataset
+}
+
 // PageVM is the top-level view model for the Studio workspace page.
 type PageVM struct {
 	DatagruntVersion   string
-	WorkspaceMode      string // "tabular" or "pdf"
+	WorkspaceMode      string // "tabular", "pdf", or "notebooks"
+	MarimoEnabled      bool
 	ConfiguredKeyCount int
 	Datasets           []worker.Dataset
 	ActiveDatasetID    string
 	Workbench          WorkbenchVM
 	Results            ResultsVM
 	PDF                PDFWorkspaceVM
+	Notebooks          NotebooksVM
 }
 
 // PDFWorkspaceVM holds state for the PDF Extraction & Rationalization workspace.

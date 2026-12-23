@@ -403,3 +403,18 @@ type RationalizeResponse struct {
 	Datasets  []Dataset             `json:"datasets"`
 	Documents []PDFDocumentListItem `json:"documents"`
 }
+
+// SyncedDataset describes a DuckDB dataset synced to Parquet for marimo notebooks.
+type SyncedDataset struct {
+	ShortTable   string `json:"short_table"`
+	SchemaName   string `json:"schema_name"`
+	TableName    string `json:"table_name"`
+	RelativePath string `json:"relative_path"`
+	RowCount     int    `json:"row_count"`
+}
+
+// SyncParquetResponse is returned by POST /datasets/sync-parquet.
+type SyncParquetResponse struct {
+	Datasets []SyncedDataset `json:"datasets"`
+	Count    int             `json:"count"`
+}

@@ -13,32 +13,36 @@ import (
 )
 
 const (
-	DefaultHost           = "127.0.0.1"
-	DefaultPort           = 3000
-	DefaultMaxUploadMB    = 100
-	DefaultQueryTimeout   = 30 * time.Second
-	DefaultIngestTimeout  = 120 * time.Second
-	DefaultPDFTimeout     = 180 * time.Second
-	DefaultStartupTimeout = 20 * time.Second
+	DefaultHost                 = "127.0.0.1"
+	DefaultPort                 = 3000
+	DefaultMaxUploadMB          = 100
+	DefaultQueryTimeout         = 30 * time.Second
+	DefaultIngestTimeout        = 120 * time.Second
+	DefaultPDFTimeout           = 180 * time.Second
+	DefaultStartupTimeout       = 20 * time.Second
+	DefaultMarimoStartupTimeout = 30 * time.Second
 )
 
 // Config holds validated runtime settings for the Datagrunt Studio Go server.
 type Config struct {
-	Host             string
-	Port             int
-	AllowNonLoopback bool
-	TrustHTTPSProxy  bool
-	DataDir          string
-	SecretsDir       string
-	WorkerDir        string
-	WorkerURL        string
-	WorkerToken      string
-	SeedDir          string
-	MaxUploadBytes   int64
-	QueryTimeout     time.Duration
-	IngestTimeout    time.Duration
-	PDFTimeout       time.Duration
-	StartupTimeout   time.Duration
+	Host                 string
+	Port                 int
+	AllowNonLoopback     bool
+	TrustHTTPSProxy      bool
+	DataDir              string
+	SecretsDir           string
+	NotebooksDir         string
+	WorkerDir            string
+	WorkerURL            string
+	WorkerToken          string
+	SeedDir              string
+	MaxUploadBytes       int64
+	QueryTimeout         time.Duration
+	IngestTimeout        time.Duration
+	PDFTimeout           time.Duration
+	StartupTimeout       time.Duration
+	MarimoEnabled        bool
+	MarimoStartupTimeout time.Duration
 }
 
 // Addr returns the host:port listen address.
@@ -206,6 +210,18 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	notebooksDir := os.Getenv("STUDIO_NOTEBOOKS_DIR")
+	if notebooksDir == "" {
+		notebooksDir = filepath.Join(dataDir, "notebooks")
+	}
+	notebooksDir, err = filepath.Abs(notebooksDir)
+	if err != nil {
+		return Config{}, fmt.Errorf("resolve notebooks dir: %w", err)
+	}
+	if err := EnsurePrivateDir(notebooksDir); err != nil {
+		return Config{}, err
+	}
+
 	workerURL, err := validateWorkerURL(os.Getenv("STUDIO_WORKER_URL"))
 	if err != nil {
 		return Config{}, err
@@ -216,6 +232,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	pdfTimeoutSec, err := envInt("STUDIO_PDF_TIMEOUT", int(DefaultPDFTimeout/time.Second), 10, 600)
+	if err != nil {
+		return Config{}, err
+	}
+	marimoEnabled := envBool("STUDIO_MARIMO_ENABLED", true)
+	marimoStartupTimeoutSec, err := envInt("STUDIO_MARIMO_STARTUP_TIMEOUT", int(DefaultMarimoStartupTimeout/time.Second), 5, 300)
 	if err != nil {
 		return Config{}, err
 	}
@@ -230,21 +251,24 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		Host:             host,
-		Port:             port,
-		AllowNonLoopback: allowNonLoopback,
-		TrustHTTPSProxy:  trustHTTPSProxy,
-		DataDir:          dataDir,
-		SecretsDir:       secretsDir,
-		WorkerDir:        workerDir,
-		WorkerURL:        workerURL,
-		WorkerToken:      os.Getenv("STUDIO_WORKER_TOKEN"),
-		SeedDir:          seedDir,
-		MaxUploadBytes:   int64(maxUploadMB) * 1024 * 1024,
-		QueryTimeout:     DefaultQueryTimeout,
-		IngestTimeout:    DefaultIngestTimeout,
-		PDFTimeout:       time.Duration(pdfTimeoutSec) * time.Second,
-		StartupTimeout:   DefaultStartupTimeout,
+		Host:                 host,
+		Port:                 port,
+		AllowNonLoopback:     allowNonLoopback,
+		TrustHTTPSProxy:      trustHTTPSProxy,
+		DataDir:              dataDir,
+		SecretsDir:           secretsDir,
+		NotebooksDir:         notebooksDir,
+		WorkerDir:            workerDir,
+		WorkerURL:            workerURL,
+		WorkerToken:          os.Getenv("STUDIO_WORKER_TOKEN"),
+		SeedDir:              seedDir,
+		MaxUploadBytes:       int64(maxUploadMB) * 1024 * 1024,
+		QueryTimeout:         DefaultQueryTimeout,
+		IngestTimeout:        DefaultIngestTimeout,
+		PDFTimeout:           time.Duration(pdfTimeoutSec) * time.Second,
+		StartupTimeout:       DefaultStartupTimeout,
+		MarimoEnabled:        marimoEnabled,
+		MarimoStartupTimeout: time.Duration(marimoStartupTimeoutSec) * time.Second,
 	}, nil
 }
 

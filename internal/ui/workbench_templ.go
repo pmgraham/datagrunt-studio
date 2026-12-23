@@ -543,14 +543,14 @@ func pythonTab(vm WorkbenchVM) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 43, "\"><div class=\"flex items-center justify-between\"><span class=\"text-xs text-ink-secondary\">Reproducible Datagrunt + DuckDB Python script</span> <button type=\"button\" data-action=\"copy-target\" data-target=\"python-code-block\" class=\"px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer\">Copy Python</button></div><pre id=\"python-code-block\" class=\"p-3 rounded-lg border border-strong bg-canvas text-xs font-mono-code text-ink overflow-x-auto max-h-40 studio-scroll select-text\"><code>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 43, "\"><div class=\"flex items-center justify-between\"><span class=\"text-xs text-ink-secondary\">Reproducible Datagrunt + DuckDB Python script</span><div class=\"flex items-center gap-1.5\"><button type=\"button\" hx-post=\"/notebooks-control/open-sql\" hx-include=\"#sql-editor\" hx-swap=\"none\" hx-indicator=\"#query-spinner\" class=\"inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer\">Open in Marimo</button> <button type=\"button\" data-action=\"copy-target\" data-target=\"python-code-block\" class=\"px-2.5 py-1 rounded-md text-xs font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle cursor-pointer\">Copy Python</button></div></div><pre id=\"python-code-block\" class=\"p-3 rounded-lg border border-strong bg-canvas text-xs font-mono-code text-ink overflow-x-auto max-h-40 studio-scroll select-text\"><code>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		var templ_7745c5c3_Var24 string
 		templ_7745c5c3_Var24, templ_7745c5c3_Err = templ.JoinStringErrs(vm.PythonCode)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/workbench.templ`, Line: 280, Col: 188}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/workbench.templ`, Line: 292, Col: 188}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var24))
 		if templ_7745c5c3_Err != nil {
@@ -589,7 +589,7 @@ func SQLSyncOOB(sql string) templ.Component {
 		var templ_7745c5c3_Var26 string
 		templ_7745c5c3_Var26, templ_7745c5c3_Err = templ.JoinStringErrs(sql)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/workbench.templ`, Line: 296, Col: 7}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `internal/ui/workbench.templ`, Line: 308, Col: 7}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var26))
 		if templ_7745c5c3_Err != nil {

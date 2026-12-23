@@ -7,9 +7,18 @@ A fast, local-first tabular and PDF workbench for exploring, extracting, rationa
 
 ## Architecture
 
-- **Go web server (`cmd/studio`, `internal/`)**: Serves the full UI (Tabular SQL + PDF Studio workspaces), HTMX HTML fragments, strict CSP/CSRF/upload security middleware, pure Go Clean/Join SQL & Python code generation, and manages the Python worker lifecycle.
+- **Go web server (`cmd/studio`, `internal/`)**: Serves the full UI (Tabular SQL, PDF Studio, and Notebooks workspaces), HTMX HTML fragments, strict CSP/CSRF/upload security middleware, pure Go Clean/Join SQL & Python/marimo code generation, and manages both Python sidecars.
 - **Managed Python worker (`worker/`)**: Runs strictly on loopback (`127.0.0.1:<ephemeral>`) behind a random per-launch `X-Worker-Token`. Wraps `datagrunt[pdf,rationalize]` for lossless tabular/PDF loading, AI schema rationalization (Gemini, Anthropic, OpenAI, Local Ollama, and optional 2-model consensus), and a sandboxed DuckDB session engine (`enable_external_access=false`).
+- **Managed marimo notebook sidecar (`internal/marimo/`, `worker/studio_worker/marimo_launcher.py`)**: Lazy-starts `marimo edit` on loopback with a per-launch random token and proxies HTTP + WebSocket traffic same-origin under `/notebooks/` inside a persistent Studio iframe. Active Studio tables sync as Parquet snapshots under `notebooks/_studio_data/` so notebooks can query them with DuckDB/Polars without DuckDB file-lock conflicts.
 - **Zero Node.js runtime**: Embedded Tailwind CSS (`app.css`) and vendored HTMX (`htmx.min.js`) ship inside the compiled Go binary via `go:embed`.
+
+## Notebooks (marimo)
+
+Switch to **Notebooks** in the top bar (or click **Open in Marimo** from the workbench's **Python** tab) to open the full reactive marimo editor inside Studio.
+
+- `STUDIO_NOTEBOOKS_DIR`: Override the private `0700` notebook directory (defaults to `<STUDIO_DATA_DIR>/notebooks`).
+- `STUDIO_MARIMO_ENABLED=0`: Disable the Notebooks sidecar and `/notebooks/` proxy.
+- `STUDIO_MARIMO_STARTUP_TIMEOUT`: Startup timeout in seconds (default `30`).
 
 ## PDF Extraction & AI Schema Rationalization
 

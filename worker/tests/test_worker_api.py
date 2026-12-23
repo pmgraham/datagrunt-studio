@@ -256,3 +256,101 @@ def test_normalize_columns_checked_vs_unchecked_stage_preview_and_confirm(client
     norm_id, orig_id = confirm.json()["imported_ids"]
     assert [c["name"] for c in by_id[norm_id]["columns"]] == ["first_name", "total_amount", "order_id"]
     assert [c["name"] for c in by_id[orig_id]["columns"]] == ["First Name", "Total Amount ($)", "Order-ID"]
+
+
+def test_sync_parquet_auth_manifest_stale_cleanup_and_sandbox(client: TestClient) -> None:
+    import json
+    import stat
+
+    # Auth required
+    assert client.post("/datasets/sync-parquet").status_code == 401
+    assert client.post("/datasets/sync-parquet", headers={"X-Worker-Token": "wrong"}).status_code == 401
+
+    session = client.app.state.session
+    data_dir: Path = session.settings.data_dir
+    notebooks_dir: Path = session.notebooks_dir
+    studio_data_dir: Path = session.notebook_data_dir
+
+    # Add a dataset in a custom schema so we can delete it and verify stale parquet + empty dir cleanup.
+    q = client.post(
+        "/query",
+        headers=_headers(),
+        json={"sql": "SELECT 1 AS id, 'alpha' AS label", "materialize_as": "custom_schema.temp_items"},
+    )
+    assert q.status_code == 200
+    temp_id = q.json()["materialized"]["id"]
+
+    # Sync datasets to _studio_data
+    res = client.post("/datasets/sync-parquet", headers=_headers())
+    assert res.status_code == 200
+    body = res.json()
+    assert body["count"] == len(body["datasets"])
+    assert body["count"] >= 4
+
+    manifest_path = studio_data_dir / "manifest.json"
+    assert manifest_path.exists()
+    assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["datasets"] == body["datasets"]
+
+    temp_entry = next(d for d in body["datasets"] if d["short_table"] == "custom_schema.temp_items")
+    assert temp_entry["schema_name"] == "custom_schema"
+    assert temp_entry["table_name"] == "temp_items"
+    assert temp_entry["relative_path"] == "_studio_data/custom_schema/temp_items.parquet"
+    assert temp_entry["row_count"] == 1
+    assert temp_entry["columns"] == [{"name": "id", "type": "INTEGER"}, {"name": "label", "type": "VARCHAR"}]
+
+    temp_pq = notebooks_dir / temp_entry["relative_path"]
+    assert temp_pq.exists()
+    assert stat.S_IMODE(temp_pq.stat().st_mode) == 0o600
+
+    # Verify the exported parquet file is readable by DuckDB.
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute("SELECT * FROM read_parquet(?)", [temp_pq.as_posix()]).fetchall()
+        assert rows == [(1, "alpha")]
+    finally:
+        con.close()
+
+    # Delete the dataset and re-sync: stale parquet file and empty schema subdir must be removed.
+    del_res = client.delete(f"/datasets/{temp_id}", headers=_headers())
+    assert del_res.status_code == 200
+    res2 = client.post("/datasets/sync-parquet", headers=_headers())
+    assert res2.status_code == 200
+    assert res2.json()["count"] == body["count"] - 1
+    assert not temp_pq.exists()
+    assert not (studio_data_dir / "custom_schema").exists()
+    manifest2 = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert all(d["short_table"] != "custom_schema.temp_items" for d in manifest2["datasets"])
+
+    # Verify DuckDB sandbox allows _studio_data ONLY, blocking notebooks/secret.py and data_dir/secrets/.
+    secret_nb = notebooks_dir / "secret.py"
+    secret_nb.write_text("API_KEY = 'top-secret-notebook'\n", encoding="utf-8")
+    secrets_dir = data_dir / "secrets"
+    secrets_dir.mkdir(mode=0o700, exist_ok=True)
+    secret_cfg = secrets_dir / "providers.json"
+    secret_cfg.write_text('{"gemini":"sk-secret"}\n', encoding="utf-8")
+
+    allowed_res = client.post(
+        "/query",
+        headers=_headers(),
+        json={"sql": "SELECT current_setting('allowed_directories')"},
+    )
+    assert allowed_res.status_code == 200
+    allowed_dirs = {Path(d).resolve() for d in allowed_res.json()["statements"][0]["rows"][0][0]}
+    assert studio_data_dir.resolve() in allowed_dirs
+    assert notebooks_dir.resolve() not in allowed_dirs
+    assert data_dir.resolve() not in allowed_dirs
+
+    for blocked_target in (secret_nb, secret_cfg):
+        p = blocked_target.as_posix()
+        for sql in (
+            f"SELECT * FROM read_text('{p}')",
+            f"COPY (SELECT 'pwned') TO '{p}'",
+        ):
+            qres = client.post("/query", headers=_headers(), json={"sql": sql})
+            assert qres.status_code == 200
+            assert qres.json()["statements"][0]["error"] is not None, f"Expected sandbox block for: {sql}"
+
+    assert "top-secret-notebook" in secret_nb.read_text(encoding="utf-8")
+    assert "sk-secret" in secret_cfg.read_text(encoding="utf-8")

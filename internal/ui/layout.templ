@@ -88,6 +88,60 @@ templ StudioPage(vm PageVM) {
 				@WorkspaceMain(vm)
 			}
 
+			if vm.MarimoEnabled {
+				<section
+					id="notebooks-shell"
+					hidden
+					aria-label="Marimo Notebooks"
+					class="h-[calc(100dvh-2.75rem)] flex min-w-0 overflow-hidden bg-canvas"
+				>
+					@NotebooksRail(vm.Notebooks, false)
+					<div class="flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas">
+						<div class="py-1.5 px-3.5 shrink-0 bg-panel border-b border-subtle flex items-center justify-between gap-2">
+							<div class="flex items-center gap-2 min-w-0">
+								<span class="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true"></span>
+								<span id="marimo-active-name" class="text-xs font-medium font-mono-code text-ink truncate">
+									if vm.Notebooks.ActiveFile != "" {
+										{ vm.Notebooks.ActiveFile }
+									} else {
+										Marimo Notebooks
+									}
+								</span>
+								<span class="hidden sm:inline text-[11px] text-ink-muted">· DuckDB tables ready in <span class="font-mono-code">con</span></span>
+							</div>
+							<div class="flex items-center gap-1.5 shrink-0">
+								<button
+									type="button"
+									hx-post="/notebooks-control/restart"
+									hx-swap="none"
+									class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors cursor-pointer"
+									title="Restart the managed marimo notebook server"
+								>
+									Restart
+								</button>
+								<a
+									id="marimo-popout"
+									href="/notebooks/"
+									target="_blank"
+									rel="noopener noreferrer"
+									class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium text-ink-secondary bg-elevated hover:bg-surface-hover border border-subtle transition-colors"
+									title="Open current notebook in a separate browser tab"
+								>
+									Pop Out
+								</a>
+							</div>
+						</div>
+						<iframe
+							id="marimo-frame"
+							title="Marimo Notebooks"
+							class="flex-1 w-full min-h-0 border-0 bg-canvas"
+							allow="clipboard-read; clipboard-write; microphone"
+							allowfullscreen
+						></iframe>
+					</div>
+				</section>
+			}
+
 			<dialog id="import-dialog" class="studio-dialog" closedby="any" aria-labelledby="import-dialog-title">
 				<div class="flex items-center justify-between px-4 py-3 border-b border-subtle bg-elevated">
 					<div>
@@ -182,8 +236,8 @@ templ WorkspaceModeNav(mode string, oob bool) {
 			hx-swap="outerHTML"
 			class={
 				"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer",
-				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode != "pdf"),
-				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode == "pdf"),
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode != "pdf" && mode != "notebooks"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode == "pdf" || mode == "notebooks"),
 			}
 		>
 			Tabular SQL
@@ -200,6 +254,18 @@ templ WorkspaceModeNav(mode string, oob bool) {
 			}
 		>
 			<span>PDF Studio</span>
+		</button>
+		<button
+			type="button"
+			hx-get="/workspace/notebooks"
+			hx-swap="none"
+			class={
+				"px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1",
+				templ.KV("bg-panel text-ink shadow-xs border border-subtle", mode == "notebooks"),
+				templ.KV("text-ink-secondary hover:text-ink border border-transparent", mode != "notebooks"),
+			}
+		>
+			<span>Notebooks</span>
 		</button>
 	</nav>
 }
