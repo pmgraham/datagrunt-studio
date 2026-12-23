@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -515,3 +516,138 @@ echo "# valid post" > "{site_dir}/content/blog/2026/december/datagrunt-studio-{s
         text=True,
     ).stdout.strip()
     assert remote_head_after_ok != remote_head_before
+
+
+def _has_bot_identity(script: str, cmd: str) -> bool:
+    bot_name = "github-actions[bot]"
+    bot_email = "github-actions[bot]@users.noreply.github.com"
+
+    name_const_ok = bool(re.search(rf'^\s*(?:readonly\s+)?BOT_NAME=(["\']?){re.escape(bot_name)}\1\s*$', script, re.M))
+    email_const_ok = bool(
+        re.search(rf'^\s*(?:readonly\s+)?BOT_EMAIL=(["\']?){re.escape(bot_email)}\1\s*$', script, re.M)
+    )
+
+    has_name = bool(re.search(rf'-c\s+user\.name=(["\']?){re.escape(bot_name)}\1(?:\s|$)', cmd)) or (
+        name_const_ok and bool(re.search(r'-c\s+user\.name=(["\']?)\$\{?BOT_NAME\}?\1(?:\s|$)', cmd))
+    )
+    has_email = bool(re.search(rf'-c\s+user\.email=(["\']?){re.escape(bot_email)}\1(?:\s|$)', cmd)) or (
+        email_const_ok and bool(re.search(r'-c\s+user\.email=(["\']?)\$\{?BOT_EMAIL\}?\1(?:\s|$)', cmd))
+    )
+    return has_name and has_email
+
+
+def test_publish_script_passes_bot_identity_on_rebase() -> None:
+    script = PUBLISH_SCRIPT.read_text(encoding="utf-8")
+    match = re.search(r"^commit_and_push_site\(\)\s*\{(.*?)^\}", script, re.DOTALL | re.MULTILINE)
+    assert match is not None, "commit_and_push_site() function not found in publish_release_notes.sh"
+
+    body = re.sub(r"\\\n\s*", " ", match.group(1))
+    logical_lines = [line.strip() for line in body.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+    pull_lines = [line for line in logical_lines if re.search(r"\bgit\b.*\bpull\b.*--rebase\b", line)]
+    assert pull_lines, "commit_and_push_site() must contain a git pull --rebase command"
+    for cmd in pull_lines:
+        assert _has_bot_identity(script, cmd), (
+            f"git pull --rebase must configure bot user.name and user.email; got: {cmd}"
+        )
+
+    commit_lines = [line for line in logical_lines if re.search(r"\bgit\b.*\bcommit\b", line)]
+    assert commit_lines, "commit_and_push_site() must contain a git commit command"
+    for cmd in commit_lines:
+        assert _has_bot_identity(script, cmd), f"git commit must configure bot user.name and user.email; got: {cmd}"
+
+
+def test_publish_release_notes_rebases_without_global_git_identity(tmp_path: Path) -> None:
+    # Set up studio repo with two commits so HEAD~1 exists
+    repo_dir = tmp_path / "datagrunt-studio"
+    _init_git_repo(repo_dir, {"README.md": "studio\n"})
+    (repo_dir / "README.md").write_text("studio v2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "feat: update"], cwd=repo_dir, check=True, capture_output=True)
+    short_sha = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--short=7", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    remote_dir = tmp_path / "site-remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(remote_dir)], check=True, capture_output=True)
+
+    seed_site = tmp_path / "site-seed"
+    _init_git_repo(seed_site, {"content/blog/_index.md": "# Blog\n", "hugo.toml": "title = 'test'\n"})
+    subprocess.run(["git", "remote", "add", "origin", str(remote_dir)], cwd=seed_site, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_site, check=True, capture_output=True)
+
+    site_dir = tmp_path / "datagrunt-site"
+    subprocess.run(["git", "clone", str(remote_dir), str(site_dir)], check=True, capture_output=True)
+
+    # Push a concurrent commit from a second checkout so site_dir is behind origin/main
+    other_site = tmp_path / "site-other"
+    subprocess.run(["git", "clone", str(remote_dir), str(other_site)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Other"], cwd=other_site, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "other@example.com"], cwd=other_site, check=True, capture_output=True
+    )
+    other_doc = other_site / "content" / "docs" / "other.md"
+    other_doc.parent.mkdir(parents=True, exist_ok=True)
+    other_doc.write_text("# Other doc\n", encoding="utf-8")
+    subprocess.run(["git", "add", "content/docs/other.md"], cwd=other_site, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "docs: concurrent update"], cwd=other_site, check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=other_site, check=True, capture_output=True)
+
+    # Stub bin directory: fake uv, python (agent), python3 (verifier)
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    post_rel = f"content/blog/2026/december/datagrunt-studio-{short_sha}-rebase.md"
+
+    fake_uv = stub_bin / "uv"
+    fake_uv.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+
+    fake_python3 = stub_bin / "python3"
+    fake_python3.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_python3.chmod(0o755)
+
+    fake_python = stub_bin / "python"
+    fake_python.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "{site_dir}/content/blog/2026/december"
+echo "# rebased post" > "{site_dir}/{post_rel}"
+""",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+
+    env = {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "HOME": str(empty_home),
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+        "REPO_DIR": str(repo_dir),
+        "SITE_DIR": str(site_dir),
+        "SITE_TOKEN": "ghs_secret_push_token",
+    }
+
+    proc = subprocess.run(
+        ["bash", str(PUBLISH_SCRIPT)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    tree_files = set(
+        subprocess.run(
+            ["git", "--git-dir", str(remote_dir), "ls-tree", "-r", "--name-only", "main"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+    )
+    assert "content/docs/other.md" in tree_files
+    assert post_rel in tree_files
