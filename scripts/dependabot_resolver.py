@@ -2653,6 +2653,18 @@ def _verify_and_merge_pr_core(
 
         try:
             with _GIT_REPO_LOCK:
+                rc_shallow, out_shallow, _ = run_command(
+                    ["git", "rev-parse", "--is-shallow-repository"],
+                    cwd=repo_dir,
+                    timeout=30.0,
+                )
+                if rc_shallow == 0 and out_shallow.strip().lower() == "true":
+                    run_command(
+                        ["git", "fetch", "--unshallow", "origin"],
+                        cwd=repo_dir,
+                        timeout=120.0,
+                        env=gh_env,
+                    )
                 rc_fetch_base, _, err_fb = run_command(
                     ["git", "fetch", "origin", base_ref],
                     cwd=repo_dir,
