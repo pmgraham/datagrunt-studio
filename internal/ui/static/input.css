@@ -451,3 +451,148 @@ dialog.studio-dialog::backdrop {
   gap: 0.35rem;
 }
 
+/* Marimo notebooks iframe stage & loading overlay */
+.marimo-frame-stage {
+  position: relative;
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.marimo-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  background-color: var(--surface-canvas);
+  color: var(--text-secondary);
+}
+
+.marimo-loading-overlay[hidden] {
+  display: none;
+}
+
+/* Accessible indeterminate <progress class="loading-spinner"> (modern-web-guidance) */
+@property --arc-start {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --arc-end {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 90deg;
+}
+
+@property --progress-dash-animation {
+  syntax: "*";
+  inherits: false;
+}
+
+@keyframes loading-spinner-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes loading-spinner-dash {
+  0% {
+    --arc-start: 0deg;
+    --arc-end: 15deg;
+  }
+  50% {
+    --arc-start: 60deg;
+    --arc-end: 300deg;
+  }
+  100% {
+    --arc-start: 360deg;
+    --arc-end: 375deg;
+  }
+}
+
+.loading-spinner {
+  --spinner-color: var(--accent);
+  --track-color: var(--border-subtle);
+  --size: 32px;
+  --thickness: 2.5px;
+  --spinner-duration: 1.5s;
+  --_used-spinner-duration: var(--spinner-duration);
+  --progress-dash-animation: , loading-spinner-dash var(--_used-spinner-duration) ease-in-out infinite;
+  --arc-start: 0deg;
+  --arc-end: 90deg;
+
+  appearance: none;
+  display: block;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  border: var(--thickness) solid transparent;
+  background-color: transparent;
+  background-image: conic-gradient(
+    from var(--arc-start),
+    var(--spinner-color) 0deg calc(var(--arc-end) - var(--arc-start)),
+    var(--track-color) calc(var(--arc-end) - var(--arc-start)) 360deg
+  );
+  animation: loading-spinner-rotate var(--_used-spinner-duration) linear infinite var(--progress-dash-animation);
+}
+
+.loading-spinner::-webkit-progress-bar {
+  background: transparent;
+}
+
+.loading-spinner::-webkit-progress-value {
+  background: transparent;
+}
+
+.loading-spinner::-moz-progress-bar {
+  background: transparent;
+}
+
+.loading-spinner::slider-fill {
+  background: transparent;
+}
+
+@supports (background-clip: border-area) {
+  .loading-spinner {
+    background-origin: border-box;
+    background-clip: border-area;
+  }
+}
+
+@supports not (background-clip: border-area) {
+  .loading-spinner {
+    border: 0;
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent calc(100% - var(--thickness)),
+      #000 calc(100% - var(--thickness) + 0.5px)
+    );
+  }
+}
+
+@media (forced-colors: active) {
+  .loading-spinner {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-spinner {
+    --_used-spinner-duration: 6s;
+    --progress-dash-animation: ;
+    --arc-end: 158deg;
+  }
+}
+

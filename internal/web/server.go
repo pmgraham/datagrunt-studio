@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ type Server struct {
 	worker  worker.Client
 	marimo  marimo.Manager
 	secrets *secrets.Store
+	uploads *chunkedUploadStore
 	logger  *slog.Logger
 	handler http.Handler
 }
@@ -51,10 +53,15 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger, opt
 	if secretsDir == "" {
 		secretsDir = cfg.DataDir
 	}
+	uploadBaseDir := cfg.DataDir
+	if uploadBaseDir == "" {
+		uploadBaseDir = os.TempDir()
+	}
 	s := &Server{
 		cfg:     cfg,
 		worker:  client,
 		secrets: secrets.NewStore(secretsDir),
+		uploads: newChunkedUploadStore(uploadBaseDir, logger),
 		logger:  logger,
 	}
 	for _, opt := range opts {
@@ -74,6 +81,9 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger, opt
 
 	mux.HandleFunc("GET /datasets/import-reset", s.handleImportReset)
 	mux.HandleFunc("POST /datasets/stage", s.handleStageFiles)
+	mux.HandleFunc("POST /datasets/upload/init", s.handleInitChunkedUpload)
+	mux.HandleFunc("POST /datasets/upload/{id}/chunk", s.handleUploadChunk)
+	mux.HandleFunc("POST /datasets/upload/complete", s.handleCompleteChunkedUpload)
 	mux.HandleFunc("POST /datasets/staged/{id}/preview", s.handlePreviewStaged)
 	mux.HandleFunc("POST /datasets/confirm", s.handleConfirmImport)
 	mux.HandleFunc("GET /datasets/{id}/select", s.handleSelectDataset)

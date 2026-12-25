@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -35,6 +36,7 @@ type Config struct {
 	WorkerDir            string
 	WorkerURL            string
 	WorkerToken          string
+	AllowedOrigins       []string
 	SeedDir              string
 	MaxUploadBytes       int64
 	QueryTimeout         time.Duration
@@ -42,6 +44,7 @@ type Config struct {
 	PDFTimeout           time.Duration
 	StartupTimeout       time.Duration
 	MarimoEnabled        bool
+	MarimoPrewarm        bool
 	MarimoStartupTimeout time.Duration
 }
 
@@ -164,6 +167,72 @@ func validateWorkerURL(raw string) (string, error) {
 	return strings.TrimRight(val, "/"), nil
 }
 
+func parseAllowedOrigins(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var origins []string
+	seen := make(map[string]struct{})
+	for _, token := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(token)
+		if entry == "" {
+			continue
+		}
+		normalized, err := parseAllowedOrigin(entry)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[normalized]; dup {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		origins = append(origins, normalized)
+	}
+	if len(origins) == 0 {
+		return nil, nil
+	}
+	return origins, nil
+}
+
+func parseAllowedOrigin(entry string) (string, error) {
+	if strings.IndexFunc(entry, unicode.IsSpace) >= 0 {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: must not contain whitespace", entry)
+	}
+	if strings.Contains(entry, "*") {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: wildcards are not allowed", entry)
+	}
+	parsed, err := url.Parse(entry)
+	if err != nil || parsed.Host == "" {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q", entry)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: scheme must be http or https", entry)
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: must not include userinfo", entry)
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: must not include a path", entry)
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: must not include a query string", entry)
+	}
+	if parsed.Fragment != "" || strings.Contains(entry, "#") {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: must not include a fragment", entry)
+	}
+	if parsed.Hostname() == "" {
+		return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: missing host", entry)
+	}
+	if portStr := parsed.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("invalid STUDIO_ALLOWED_ORIGINS entry %q: invalid port", entry)
+		}
+	}
+	return scheme + "://" + strings.ToLower(parsed.Host), nil
+}
+
 // Load reads and validates configuration from environment variables.
 func Load() (Config, error) {
 	host := envOr("STUDIO_HOST", DefaultHost)
@@ -227,6 +296,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	allowedOrigins, err := parseAllowedOrigins(os.Getenv("STUDIO_ALLOWED_ORIGINS"))
+	if err != nil {
+		return Config{}, err
+	}
+
 	maxUploadMB, err := envInt("STUDIO_MAX_UPLOAD_MB", DefaultMaxUploadMB, 1, 2048)
 	if err != nil {
 		return Config{}, err
@@ -236,6 +310,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	marimoEnabled := envBool("STUDIO_MARIMO_ENABLED", true)
+	marimoPrewarm := envBool("STUDIO_MARIMO_PREWARM", true)
 	marimoStartupTimeoutSec, err := envInt("STUDIO_MARIMO_STARTUP_TIMEOUT", int(DefaultMarimoStartupTimeout/time.Second), 5, 300)
 	if err != nil {
 		return Config{}, err
@@ -261,6 +336,7 @@ func Load() (Config, error) {
 		WorkerDir:            workerDir,
 		WorkerURL:            workerURL,
 		WorkerToken:          os.Getenv("STUDIO_WORKER_TOKEN"),
+		AllowedOrigins:       allowedOrigins,
 		SeedDir:              seedDir,
 		MaxUploadBytes:       int64(maxUploadMB) * 1024 * 1024,
 		QueryTimeout:         DefaultQueryTimeout,
@@ -268,6 +344,7 @@ func Load() (Config, error) {
 		PDFTimeout:           time.Duration(pdfTimeoutSec) * time.Second,
 		StartupTimeout:       DefaultStartupTimeout,
 		MarimoEnabled:        marimoEnabled,
+		MarimoPrewarm:        marimoPrewarm,
 		MarimoStartupTimeout: time.Duration(marimoStartupTimeoutSec) * time.Second,
 	}, nil
 }

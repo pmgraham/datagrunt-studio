@@ -3,6 +3,8 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -311,5 +313,131 @@ func TestLoadNotebooksDirAndMarimoConfig(t *testing.T) {
 	t.Setenv("STUDIO_NOTEBOOKS_DIR", symLink)
 	if _, err := config.Load(); err == nil {
 		t.Fatal("expected symlinked STUDIO_NOTEBOOKS_DIR to be rejected")
+	}
+}
+
+func TestLoadAllowedOrigins(t *testing.T) {
+	baseEnv := func(t *testing.T, allowedOrigins string) {
+		t.Helper()
+		t.Setenv("STUDIO_HOST", "127.0.0.1")
+		t.Setenv("STUDIO_ALLOW_NON_LOOPBACK", "")
+		t.Setenv("STUDIO_DATA_DIR", t.TempDir())
+		t.Setenv("STUDIO_SECRETS_DIR", t.TempDir())
+		t.Setenv("STUDIO_WORKER_URL", "")
+		t.Setenv("STUDIO_ALLOWED_ORIGINS", allowedOrigins)
+	}
+
+	validCases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "unset_or_empty",
+			raw:  "",
+			want: nil,
+		},
+		{
+			name: "whitespace_and_commas_only",
+			raw:  " ,  , ",
+			want: nil,
+		},
+		{
+			name: "single_https_origin_normalized",
+			raw:  "  HTTPS://Studio.Example.COM/ ",
+			want: []string{"https://studio.example.com"},
+		},
+		{
+			name: "multiple_normalized_and_deduplicated_in_order",
+			raw:  "  HTTPS://Studio.Example.COM/ , http://LOCALHOST:3000 , https://studio.example.com  , , https://app.example.com:8443/ ",
+			want: []string{
+				"https://studio.example.com",
+				"http://localhost:3000",
+				"https://app.example.com:8443",
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseEnv(t, tc.raw)
+			cfg, err := config.Load()
+			if err != nil {
+				t.Fatalf("expected valid STUDIO_ALLOWED_ORIGINS %q to succeed, got %v", tc.raw, err)
+			}
+			if !slices.Equal(cfg.AllowedOrigins, tc.want) {
+				t.Fatalf("AllowedOrigins = %v, want %v", cfg.AllowedOrigins, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{"wildcard", "https://*.example.com"},
+		{"ftp_scheme", "ftp://example.com"},
+		{"javascript_scheme", "javascript:alert(1)"},
+		{"missing_scheme", "example.com"},
+		{"path", "https://example.com/foo"},
+		{"query", "https://example.com?a=1"},
+		{"empty_query", "https://example.com?"},
+		{"fragment", "https://example.com#x"},
+		{"empty_fragment", "https://example.com#"},
+		{"userinfo_with_pass", "https://user:pass@example.com"},
+		{"userinfo_only", "https://user@example.com"},
+		{"missing_host_with_port", "https://:8080"},
+		{"space_in_host", "http://exa mple.com"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			baseEnv(t, tc.raw)
+			_, err := config.Load()
+			if err == nil {
+				t.Fatalf("expected invalid STUDIO_ALLOWED_ORIGINS %q to fail", tc.raw)
+			}
+			if !strings.Contains(err.Error(), "STUDIO_ALLOWED_ORIGINS") {
+				t.Fatalf("expected error for %q to mention STUDIO_ALLOWED_ORIGINS, got %q", tc.raw, err.Error())
+			}
+		})
+	}
+}
+
+func TestLoadMarimoPrewarm(t *testing.T) {
+	cases := []struct {
+		name  string
+		unset bool
+		raw   string
+		want  bool
+	}{
+		{name: "unset", unset: true, want: true},
+		{name: "0", raw: "0", want: false},
+		{name: "false", raw: "false", want: false},
+		{name: "1", raw: "1", want: true},
+		{name: "true", raw: "true", want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STUDIO_HOST", "127.0.0.1")
+			t.Setenv("STUDIO_ALLOW_NON_LOOPBACK", "")
+			t.Setenv("STUDIO_DATA_DIR", t.TempDir())
+			t.Setenv("STUDIO_SECRETS_DIR", t.TempDir())
+			t.Setenv("STUDIO_NOTEBOOKS_DIR", t.TempDir())
+			t.Setenv("STUDIO_WORKER_URL", "")
+			t.Setenv("STUDIO_MARIMO_PREWARM", tc.raw)
+			if tc.unset {
+				if err := os.Unsetenv("STUDIO_MARIMO_PREWARM"); err != nil {
+					t.Fatalf("Unsetenv STUDIO_MARIMO_PREWARM: %v", err)
+				}
+			}
+
+			cfg, err := config.Load()
+			if err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			if cfg.MarimoPrewarm != tc.want {
+				t.Fatalf("MarimoPrewarm = %v, want %v", cfg.MarimoPrewarm, tc.want)
+			}
+		})
 	}
 }

@@ -637,3 +637,59 @@ def test_sync_parquet_skips_rewrite_when_unchanged_and_resyncs_on_mutation(clien
     assert r5.status_code == 200
     assert extra_pq.is_file()
     assert manifest_path.stat().st_mtime_ns > mtime3
+
+
+def test_ensure_seeded_runs_seed_once_under_concurrency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from studio_worker.session import StudioSession
+
+    data_dir = tmp_path / "concurrent_data"
+    data_dir.mkdir(mode=0o700)
+    settings = Settings(data_dir=data_dir, seed_dir=SEED_DIR, worker_token=TOKEN)
+    session = StudioSession(settings=settings)
+    try:
+        orig_seed = session.seed
+        counter_lock = threading.Lock()
+        seed_calls = 0
+        seed_finished = threading.Event()
+        errors: list[BaseException] = []
+        observed_finished: list[bool] = []
+        thread_count = 8
+        barrier = threading.Barrier(thread_count)
+
+        def _wrapped_seed() -> None:
+            nonlocal seed_calls
+            with counter_lock:
+                seed_calls += 1
+            time.sleep(0.05)
+            orig_seed()
+            seed_finished.set()
+
+        monkeypatch.setattr(session, "seed", _wrapped_seed)
+
+        def _worker() -> None:
+            try:
+                barrier.wait(timeout=5)
+                session.ensure_seeded()
+                finished = seed_finished.is_set()
+                with counter_lock:
+                    observed_finished.append(finished)
+            except BaseException as exc:
+                with counter_lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_worker) for _ in range(thread_count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+            assert not t.is_alive(), "Worker thread timed out"
+
+        assert errors == []
+        assert seed_calls == 1
+        assert len(observed_finished) == thread_count
+        assert all(observed_finished), "ensure_seeded() returned before seed() finished"
+    finally:
+        session.close()

@@ -27,7 +27,7 @@ COPY --chown=studio:studio seed ./seed
 COPY --from=go-builder --chown=studio:studio /out/studio /app/studio
 
 USER studio
-RUN cd /app/worker && uv sync --no-dev
+RUN cd /app/worker && uv sync --no-dev --compile-bytecode
 
 # Safe loopback defaults: direct `docker run` stays bound to container loopback.
 # Set STUDIO_HOST=0.0.0.0 and STUDIO_ALLOW_NON_LOOPBACK=1 only when publishing

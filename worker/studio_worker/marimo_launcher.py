@@ -12,8 +12,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from studio_worker.__main__ import _write_port_file
-from studio_worker.config import default_data_dir, ensure_private_dir
+from studio_worker.config import default_data_dir, ensure_private_dir, write_port_file
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHUTDOWN_GRACE_SECONDS = 5.0
@@ -197,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
                 proc.stdin.close()
 
         if args.port_file:
-            _write_port_file(Path(args.port_file), bound_port)
+            write_port_file(Path(args.port_file), bound_port)
 
         if args.watch_stdin:
             _start_parent_watchdog(_on_stdin_eof)

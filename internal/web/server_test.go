@@ -7,6 +7,7 @@ import (
 	"errors"
 	"html"
 	"io"
+	"io/fs"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
@@ -15,11 +16,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pmgraham/datagrunt-studio/internal/config"
+	"github.com/pmgraham/datagrunt-studio/internal/ui"
 	"github.com/pmgraham/datagrunt-studio/internal/web"
 	"github.com/pmgraham/datagrunt-studio/internal/worker"
 )
@@ -34,6 +39,7 @@ type fakeWorker struct {
 	lastPreviewReq          worker.StagedPreviewRequest
 	stagedColumns           []string
 	stagedColumnsNormalized []string
+	stagedFiles             map[string][]byte
 	exportFilename          string
 	pdfExportFilename       string
 	syncParquetCalls        int
@@ -58,7 +64,11 @@ func (f *fakeWorker) StageFiles(_ context.Context, files []worker.UploadPart) ([
 	}
 	out := make([]worker.StagedFile, 0, len(files))
 	for _, p := range files {
-		_, _ = io.Copy(io.Discard, p.Reader)
+		data, _ := io.ReadAll(p.Reader)
+		if f.stagedFiles == nil {
+			f.stagedFiles = make(map[string][]byte)
+		}
+		f.stagedFiles[p.Filename] = data
 		out = append(out, worker.StagedFile{
 			StagedID:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			Filename:          p.Filename,
@@ -1659,4 +1669,560 @@ func TestNotebookSyncOnMutations(t *testing.T) {
 			})
 		}
 	})
+}
+
+func newChunkedTestServer(t *testing.T, maxUploadBytes int64) (*web.Server, *fakeWorker, *http.Cookie, string) {
+	t.Helper()
+	dataDir := t.TempDir()
+	fw := &fakeWorker{}
+	cfg := config.Config{
+		Host:           "127.0.0.1",
+		Port:           3000,
+		DataDir:        dataDir,
+		SecretsDir:     t.TempDir(),
+		MaxUploadBytes: maxUploadBytes,
+		QueryTimeout:   5 * time.Second,
+		IngestTimeout:  10 * time.Second,
+	}
+	srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	initRec := httptest.NewRecorder()
+	srv.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, testOrigin+"/", nil))
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", initRec.Code)
+	}
+	return srv, fw, initRec.Result().Cookies()[0], dataDir
+}
+
+func postJSON(srv *web.Server, csrfCookie *http.Cookie, path string, payload any) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, testOrigin+path, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if csrfCookie != nil {
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func postChunk(srv *web.Server, csrfCookie *http.Cookie, uploadID string, offset int64, data []byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, testOrigin+"/datasets/upload/"+uploadID+"/chunk", bytes.NewReader(data))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Chunk-Offset", strconv.FormatInt(offset, 10))
+	if csrfCookie != nil {
+		req.Header.Set("X-CSRF-Token", csrfCookie.Value)
+		req.AddCookie(csrfCookie)
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestChunkedDatasetUploadFlow(t *testing.T) {
+	srv, fw, csrfCookie, dataDir := newChunkedTestServer(t, 20*1024*1024)
+
+	chunk1 := []byte("id,name\n1,alpha\n2,beta\n")
+	chunk2 := []byte("3,gamma\n4,delta\n")
+	full := append(append([]byte{}, chunk1...), chunk2...)
+
+	initRec := postJSON(srv, csrfCookie, "/datasets/upload/init", map[string]any{
+		"filename": "sales.csv",
+		"size":     len(full),
+	})
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("POST /datasets/upload/init expected 200, got %d: %s", initRec.Code, initRec.Body.String())
+	}
+	var initResp struct {
+		UploadID  string `json:"upload_id"`
+		ChunkSize int64  `json:"chunk_size"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("invalid init JSON: %v (body=%q)", err, initRec.Body.String())
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(initResp.UploadID) {
+		t.Fatalf("upload_id %q is not 32 lowercase hex chars", initResp.UploadID)
+	}
+	if initResp.ChunkSize != 8388608 {
+		t.Fatalf("chunk_size = %d, want 8388608", initResp.ChunkSize)
+	}
+
+	c1Rec := postChunk(srv, csrfCookie, initResp.UploadID, 0, chunk1)
+	if c1Rec.Code != http.StatusOK {
+		t.Fatalf("chunk 1 expected 200, got %d: %s", c1Rec.Code, c1Rec.Body.String())
+	}
+	var c1Resp struct {
+		Received int64 `json:"received"`
+	}
+	if err := json.Unmarshal(c1Rec.Body.Bytes(), &c1Resp); err != nil {
+		t.Fatalf("invalid chunk 1 JSON: %v (body=%q)", err, c1Rec.Body.String())
+	}
+	if c1Resp.Received != int64(len(chunk1)) {
+		t.Fatalf("chunk 1 received = %d, want %d", c1Resp.Received, len(chunk1))
+	}
+
+	c2Rec := postChunk(srv, csrfCookie, initResp.UploadID, int64(len(chunk1)), chunk2)
+	if c2Rec.Code != http.StatusOK {
+		t.Fatalf("chunk 2 expected 200, got %d: %s", c2Rec.Code, c2Rec.Body.String())
+	}
+	var c2Resp struct {
+		Received int64 `json:"received"`
+	}
+	if err := json.Unmarshal(c2Rec.Body.Bytes(), &c2Resp); err != nil {
+		t.Fatalf("invalid chunk 2 JSON: %v (body=%q)", err, c2Rec.Body.String())
+	}
+	if c2Resp.Received != int64(len(full)) {
+		t.Fatalf("chunk 2 received = %d, want %d", c2Resp.Received, len(full))
+	}
+
+	completeRec := postJSON(srv, csrfCookie, "/datasets/upload/complete", map[string]any{
+		"upload_ids": []string{initResp.UploadID},
+	})
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("POST /datasets/upload/complete expected 200, got %d: %s", completeRec.Code, completeRec.Body.String())
+	}
+	completeBody := completeRec.Body.String()
+	if !strings.Contains(completeBody, "Import into DuckDB") {
+		t.Fatalf("expected ImportStagedPreview markup containing %q, got: %s", "Import into DuckDB", completeBody)
+	}
+	if !strings.Contains(completeBody, "sales.csv") {
+		t.Fatalf("expected filename sales.csv in complete HTML, got: %s", completeBody)
+	}
+
+	gotBytes, ok := fw.stagedFiles["sales.csv"]
+	if !ok {
+		t.Fatalf("expected fakeWorker.StageFiles to receive sales.csv, got keys=%v", fw.stagedFiles)
+	}
+	if !bytes.Equal(gotBytes, full) {
+		t.Fatalf("staged bytes mismatch: got %q, want %q", string(gotBytes), string(full))
+	}
+
+	partFiles, err := filepath.Glob(filepath.Join(dataDir, "chunked_uploads", "*.part"))
+	if err != nil {
+		t.Fatalf("glob chunked_uploads: %v", err)
+	}
+	if len(partFiles) != 0 {
+		t.Fatalf("expected zero remaining .part files in chunked_uploads, got %v", partFiles)
+	}
+}
+
+func TestChunkedDatasetUploadRejectsInvalidInputs(t *testing.T) {
+	const maxUpload = 1024
+	srv, _, csrfCookie, _ := newChunkedTestServer(t, maxUpload)
+
+	// Missing CSRF on init -> 403.
+	noCSRFRec := postJSON(srv, nil, "/datasets/upload/init", map[string]any{
+		"filename": "sales.csv",
+		"size":     10,
+	})
+	if noCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF on init: expected 403, got %d", noCSRFRec.Code)
+	}
+
+	// Unsupported extension, zero size, negative size, oversized -> 400.
+	badInits := []struct {
+		name string
+		file string
+		size int64
+	}{
+		{"unsupported extension", "evil.exe", 10},
+		{"zero size", "sales.csv", 0},
+		{"negative size", "sales.csv", -5},
+		{"exceeds max upload", "sales.csv", maxUpload + 1},
+	}
+	for _, tc := range badInits {
+		rec := postJSON(srv, csrfCookie, "/datasets/upload/init", map[string]any{
+			"filename": tc.file,
+			"size":     tc.size,
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("init %s: expected 400, got %d (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Invalid upload ID on chunk -> 400.
+	badIDRec := postChunk(srv, csrfCookie, "not-a-valid-id", 0, []byte("a,b\n"))
+	if badIDRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid upload ID on chunk: expected 400, got %d (body=%s)", badIDRec.Code, badIDRec.Body.String())
+	}
+
+	// Create valid upload for offset/empty/incomplete checks.
+	initRec := postJSON(srv, csrfCookie, "/datasets/upload/init", map[string]any{
+		"filename": "partial.csv",
+		"size":     64,
+	})
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("valid init expected 200, got %d: %s", initRec.Code, initRec.Body.String())
+	}
+	var initResp struct {
+		UploadID string `json:"upload_id"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("invalid init JSON: %v", err)
+	}
+
+	// Mismatched X-Chunk-Offset -> 400.
+	badOffsetRec := postChunk(srv, csrfCookie, initResp.UploadID, 5, []byte("a,b\n"))
+	if badOffsetRec.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched offset: expected 400, got %d (body=%s)", badOffsetRec.Code, badOffsetRec.Body.String())
+	}
+
+	// Empty chunk -> 400.
+	emptyChunkRec := postChunk(srv, csrfCookie, initResp.UploadID, 0, nil)
+	if emptyChunkRec.Code != http.StatusBadRequest {
+		t.Fatalf("empty chunk: expected 400, got %d (body=%s)", emptyChunkRec.Code, emptyChunkRec.Body.String())
+	}
+
+	// Complete before all bytes received -> 400.
+	partRec := postChunk(srv, csrfCookie, initResp.UploadID, 0, []byte("a,b\n1,2\n"))
+	if partRec.Code != http.StatusOK {
+		t.Fatalf("partial valid chunk expected 200, got %d: %s", partRec.Code, partRec.Body.String())
+	}
+	incompleteRec := postJSON(srv, csrfCookie, "/datasets/upload/complete", map[string]any{
+		"upload_ids": []string{initResp.UploadID},
+	})
+	if incompleteRec.Code != http.StatusBadRequest {
+		t.Fatalf("incomplete complete: expected 400, got %d (body=%s)", incompleteRec.Code, incompleteRec.Body.String())
+	}
+
+	// ELF magic bytes on chunk 0 -> 400.
+	elfInitRec := postJSON(srv, csrfCookie, "/datasets/upload/init", map[string]any{
+		"filename": "binary.csv",
+		"size":     8,
+	})
+	if elfInitRec.Code != http.StatusOK {
+		t.Fatalf("ELF test init expected 200, got %d: %s", elfInitRec.Code, elfInitRec.Body.String())
+	}
+	var elfInitResp struct {
+		UploadID string `json:"upload_id"`
+	}
+	if err := json.Unmarshal(elfInitRec.Body.Bytes(), &elfInitResp); err != nil {
+		t.Fatalf("invalid ELF init JSON: %v", err)
+	}
+	elfChunkRec := postChunk(srv, csrfCookie, elfInitResp.UploadID, 0, []byte{0x7F, 'E', 'L', 'F', 0x00, 0x01, 0x02, 0x03})
+	if elfChunkRec.Code != http.StatusBadRequest {
+		t.Fatalf("ELF magic bytes on chunk 0: expected 400, got %d (body=%s)", elfChunkRec.Code, elfChunkRec.Body.String())
+	}
+}
+
+func TestAppJSContainsChunkedUploadAndErrorHandlers(t *testing.T) {
+	raw, err := fs.ReadFile(ui.StaticFS(), "app.js")
+	if err != nil {
+		t.Fatalf("failed to read embedded app.js: %v", err)
+	}
+	content := string(raw)
+
+	required := []string{
+		"/datasets/upload/init",
+		"/datasets/upload/",
+		"htmx:responseError",
+		"htmx:sendError",
+	}
+	for _, needle := range required {
+		if !strings.Contains(content, needle) {
+			t.Errorf("app.js missing required substring %q", needle)
+		}
+	}
+	if strings.Contains(content, ".innerHTML") {
+		t.Errorf("app.js must not use .innerHTML property access or assignment")
+	}
+}
+
+func extractJSListenerBodies(src, eventName string) []string {
+	re := regexp.MustCompile(`addEventListener\(\s*["']` + regexp.QuoteMeta(eventName) + `["']\s*,`)
+	locs := re.FindAllStringIndex(src, -1)
+	bodies := make([]string, 0, len(locs))
+	for _, loc := range locs {
+		start := strings.IndexByte(src[loc[1]:], '{')
+		if start < 0 {
+			continue
+		}
+		openIdx := loc[1] + start
+		depth := 0
+		for i := openIdx; i < len(src); i++ {
+			switch src[i] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					bodies = append(bodies, src[openIdx:i+1])
+					i = len(src)
+				}
+			}
+		}
+	}
+	return bodies
+}
+
+func TestNotebooksLoadingOverlayAssets(t *testing.T) {
+	jsRaw, err := fs.ReadFile(ui.StaticFS(), "app.js")
+	if err != nil {
+		t.Fatalf("failed to read embedded app.js: %v", err)
+	}
+	js := string(jsRaw)
+
+	requiredJS := []string{
+		"marimo-loading-overlay",
+		"marimo-frame-stage",
+		"loading-spinner",
+		"setNotebooksLoading",
+		"optimisticallyShowNotebooks",
+	}
+	for _, needle := range requiredJS {
+		if !strings.Contains(js, needle) {
+			t.Errorf("app.js missing required substring %q", needle)
+		}
+	}
+	if strings.Contains(js, ".innerHTML") {
+		t.Errorf("app.js must not use .innerHTML property access or assignment")
+	}
+
+	clearLoadingRe := regexp.MustCompile(`setNotebooksLoading\(\s*false\b`)
+	for _, evt := range []string{"load", "htmx:responseError", "htmx:sendError"} {
+		bodies := extractJSListenerBodies(js, evt)
+		cleared := false
+		for _, body := range bodies {
+			if clearLoadingRe.MatchString(body) {
+				cleared = true
+				break
+			}
+		}
+		if !cleared {
+			t.Errorf("app.js must call setNotebooksLoading(false) inside %q event handler", evt)
+		}
+	}
+
+	cssRaw, err := fs.ReadFile(ui.StaticFS(), "app.css")
+	if err != nil {
+		t.Fatalf("failed to read embedded app.css: %v", err)
+	}
+	css := string(cssRaw)
+
+	requiredCSS := []string{
+		".loading-spinner",
+		".marimo-loading-overlay",
+		"prefers-reduced-motion",
+	}
+	for _, needle := range requiredCSS {
+		if !strings.Contains(css, needle) {
+			t.Errorf("app.css missing required substring %q", needle)
+		}
+	}
+}
+
+type hookWorker struct {
+	*fakeWorker
+	syncCalls atomic.Int64
+	onSync    func(ctx context.Context) (worker.SyncParquetResponse, error)
+}
+
+func (w *hookWorker) SyncDatasetsParquet(ctx context.Context) (worker.SyncParquetResponse, error) {
+	w.syncCalls.Add(1)
+	if w.onSync != nil {
+		return w.onSync(ctx)
+	}
+	return worker.SyncParquetResponse{}, nil
+}
+
+type hookMarimo struct {
+	*fakeMarimo
+	startCalls atomic.Int64
+	onStart    func(ctx context.Context) error
+}
+
+func (m *hookMarimo) EnsureStarted(ctx context.Context) error {
+	m.startCalls.Add(1)
+	if m.onStart != nil {
+		return m.onStart(ctx)
+	}
+	return nil
+}
+
+func TestNotebooksWorkspaceRunsSyncAndStartConcurrently(t *testing.T) {
+	notebooksDir := t.TempDir()
+	_ = os.Chmod(notebooksDir, 0o700)
+	dataDir := t.TempDir()
+	_ = os.Chmod(dataDir, 0o700)
+
+	syncEntered := make(chan struct{})
+	marimoEntered := make(chan struct{})
+	var syncOnce, marimoOnce sync.Once
+	var syncTimedOut, marimoTimedOut atomic.Bool
+	const barrierTimeout = 750 * time.Millisecond
+
+	hw := &hookWorker{
+		fakeWorker: &fakeWorker{
+			datasets: []worker.Dataset{{
+				ID:         "ds1",
+				Name:       "raw_sales_data.csv",
+				SourceType: "csv",
+				Table:      "session.imported.raw_sales_data",
+				ShortTable: "imported.raw_sales_data",
+				Columns:    []worker.Column{{Name: "id", Type: "INTEGER"}},
+				RowCount:   10,
+				SchemaName: "imported",
+			}},
+		},
+		onSync: func(_ context.Context) (worker.SyncParquetResponse, error) {
+			syncOnce.Do(func() { close(syncEntered) })
+			select {
+			case <-marimoEntered:
+				return worker.SyncParquetResponse{
+					Datasets: []worker.SyncedDataset{{
+						ShortTable:   "imported.raw_sales_data",
+						SchemaName:   "imported",
+						TableName:    "raw_sales_data",
+						RelativePath: "_studio_data/imported/raw_sales_data.parquet",
+						RowCount:     10,
+					}},
+					Count: 1,
+				}, nil
+			case <-time.After(barrierTimeout):
+				syncTimedOut.Store(true)
+				return worker.SyncParquetResponse{}, errors.New("timed out waiting for marimo.EnsureStarted concurrently")
+			}
+		},
+	}
+
+	hm := &hookMarimo{
+		fakeMarimo: &fakeMarimo{},
+		onStart: func(_ context.Context) error {
+			marimoOnce.Do(func() { close(marimoEntered) })
+			select {
+			case <-syncEntered:
+				return nil
+			case <-time.After(barrierTimeout):
+				marimoTimedOut.Store(true)
+				return errors.New("timed out waiting for worker.SyncDatasetsParquet concurrently")
+			}
+		},
+	}
+
+	cfg := config.Config{
+		Host:                 "127.0.0.1",
+		Port:                 3000,
+		DataDir:              dataDir,
+		NotebooksDir:         notebooksDir,
+		MarimoEnabled:        true,
+		MarimoStartupTimeout: 5 * time.Second,
+		MaxUploadBytes:       10 * 1024 * 1024,
+		QueryTimeout:         5 * time.Second,
+		IngestTimeout:        10 * time.Second,
+	}
+	srv := web.NewServer(cfg, hw, slog.New(slog.NewTextHandler(io.Discard, nil)), web.WithMarimo(hm))
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testOrigin+"/workspace/notebooks", nil))
+
+	if syncTimedOut.Load() || marimoTimedOut.Load() {
+		t.Fatalf("expected SyncDatasetsParquet and EnsureStarted to run concurrently (syncTimedOut=%v marimoTimedOut=%v)", syncTimedOut.Load(), marimoTimedOut.Load())
+	}
+	if hw.syncCalls.Load() != 1 || hm.startCalls.Load() != 1 {
+		t.Fatalf("expected syncCalls=1 startCalls=1, got syncCalls=%d startCalls=%d", hw.syncCalls.Load(), hm.startCalls.Load())
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /workspace/notebooks expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPrewarmNotebooks(t *testing.T) {
+	t.Run("enabled_syncs_and_seeds_welcome", func(t *testing.T) {
+		notebooksDir := t.TempDir()
+		_ = os.Chmod(notebooksDir, 0o700)
+		dataDir := t.TempDir()
+		_ = os.Chmod(dataDir, 0o700)
+
+		syncCalled := make(chan struct{})
+		var syncOnce sync.Once
+		hw := &hookWorker{
+			fakeWorker: &fakeWorker{},
+			onSync: func(_ context.Context) (worker.SyncParquetResponse, error) {
+				syncOnce.Do(func() { close(syncCalled) })
+				return worker.SyncParquetResponse{}, nil
+			},
+		}
+		hm := &hookMarimo{fakeMarimo: &fakeMarimo{}}
+
+		cfg := config.Config{
+			Host:                 "127.0.0.1",
+			Port:                 3000,
+			DataDir:              dataDir,
+			NotebooksDir:         notebooksDir,
+			MarimoEnabled:        true,
+			MarimoStartupTimeout: 5 * time.Second,
+			MaxUploadBytes:       10 * 1024 * 1024,
+			QueryTimeout:         5 * time.Second,
+			IngestTimeout:        10 * time.Second,
+		}
+		srv := web.NewServer(cfg, hw, slog.New(slog.NewTextHandler(io.Discard, nil)), web.WithMarimo(hm))
+
+		srv.PrewarmNotebooks(context.Background())
+
+		select {
+		case <-syncCalled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for PrewarmNotebooks to invoke SyncDatasetsParquet")
+		}
+
+		welcomePath := filepath.Join(notebooksDir, "welcome_studio.py")
+		deadline := time.Now().Add(2 * time.Second)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if _, err := os.Stat(welcomePath); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for PrewarmNotebooks to seed %s", welcomePath)
+			}
+			<-ticker.C
+		}
+	})
+
+	disabledCases := []struct {
+		name          string
+		marimoEnabled bool
+		withMarimo    bool
+	}{
+		{name: "disabled_flag", marimoEnabled: false, withMarimo: true},
+		{name: "nil_manager", marimoEnabled: true, withMarimo: false},
+	}
+	for _, tc := range disabledCases {
+		t.Run(tc.name, func(t *testing.T) {
+			notebooksDir := t.TempDir()
+			_ = os.Chmod(notebooksDir, 0o700)
+			dataDir := t.TempDir()
+			_ = os.Chmod(dataDir, 0o700)
+
+			hw := &hookWorker{fakeWorker: &fakeWorker{}}
+			cfg := config.Config{
+				Host:                 "127.0.0.1",
+				Port:                 3000,
+				DataDir:              dataDir,
+				NotebooksDir:         notebooksDir,
+				MarimoEnabled:        tc.marimoEnabled,
+				MarimoStartupTimeout: 5 * time.Second,
+				MaxUploadBytes:       10 * 1024 * 1024,
+				QueryTimeout:         5 * time.Second,
+				IngestTimeout:        10 * time.Second,
+			}
+			var opts []web.ServerOption
+			if tc.withMarimo {
+				opts = append(opts, web.WithMarimo(&hookMarimo{fakeMarimo: &fakeMarimo{}}))
+			}
+			srv := web.NewServer(cfg, hw, slog.New(slog.NewTextHandler(io.Discard, nil)), opts...)
+
+			srv.PrewarmNotebooks(context.Background())
+
+			time.Sleep(150 * time.Millisecond)
+			if got := hw.syncCalls.Load(); got != 0 {
+				t.Fatalf("expected 0 SyncDatasetsParquet calls when disabled, got %d", got)
+			}
+			welcomePath := filepath.Join(notebooksDir, "welcome_studio.py")
+			if _, err := os.Stat(welcomePath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be created when disabled, err=%v", welcomePath, err)
+			}
+		})
+	}
 }

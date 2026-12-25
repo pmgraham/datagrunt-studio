@@ -50,15 +50,18 @@ type Supervisor struct {
 	logger  *slog.Logger
 	startMu sync.Mutex
 
-	mu        sync.RWMutex
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	portFile  string
-	exited    chan struct{}
-	proxy     *httputil.ReverseProxy
-	targetURL *url.URL
-	token     string
-	status    string
+	mu          sync.RWMutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	portFile    string
+	exited      chan struct{}
+	startDone   chan struct{}
+	startCancel context.CancelFunc
+	startErr    error
+	proxy       *httputil.ReverseProxy
+	targetURL   *url.URL
+	token       string
+	status      string
 }
 
 // NewSupervisor constructs a marimo supervisor for cfg.
@@ -90,45 +93,133 @@ func (s *Supervisor) Status() string {
 	return status
 }
 
+// Warmup starts the marimo sidecar asynchronously in the background if it is
+// not already running or starting.
+func (s *Supervisor) Warmup(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isRunningUnderLock() || s.startDone != nil {
+		return
+	}
+
+	warmTimeout := max(s.cfg.MarimoStartupTimeout, 60*time.Second)
+	s.launchStartLocked(ctx, warmTimeout, true)
+}
+
 // EnsureStarted lazily starts the marimo sidecar if it is not already running.
 // Concurrent callers coalesce onto a single startup attempt.
 func (s *Supervisor) EnsureStarted(ctx context.Context) error {
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-
-	if s.isRunningLocked() {
+	s.mu.RLock()
+	running := s.isRunningUnderLock()
+	s.mu.RUnlock()
+	if running {
 		return nil
 	}
-	return s.startLocked(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.isRunningUnderLock() {
+		s.mu.Unlock()
+		return nil
+	}
+	done := s.startDone
+	if done == nil {
+		done = s.launchStartLocked(context.Background(), s.cfg.MarimoStartupTimeout, false)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-done:
+		s.mu.RLock()
+		running = s.isRunningUnderLock()
+		err := s.startErr
+		s.mu.RUnlock()
+		if running {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Restart stops any running marimo sidecar and starts a fresh instance.
 func (s *Supervisor) Restart(ctx context.Context) error {
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-
-	s.stopLocked()
-	return s.startLocked(ctx)
+	s.Stop()
+	return s.EnsureStarted(ctx)
 }
 
 // Stop terminates the managed marimo sidecar process group cleanly.
 func (s *Supervisor) Stop() {
+	s.mu.Lock()
+	cancel := s.startCancel
+	done := s.startDone
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 
 	s.stopLocked()
 }
 
-func (s *Supervisor) isRunningLocked() bool {
-	s.mu.RLock()
-	running := s.status == statusRunning && s.exited != nil && !isClosed(s.exited)
-	s.mu.RUnlock()
-	return running
+func (s *Supervisor) isRunningUnderLock() bool {
+	return s.status == statusRunning && s.exited != nil && !isClosed(s.exited)
+}
+
+// launchStartLocked starts a single-flight startup goroutine. Caller must hold s.mu.
+func (s *Supervisor) launchStartLocked(parentCtx context.Context, timeout time.Duration, warnOnFail bool) chan struct{} {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	done := make(chan struct{})
+	s.startDone = done
+	s.startCancel = cancel
+	s.startErr = nil
+	s.status = statusStarting
+
+	go func() {
+		defer close(done)
+		defer cancel()
+
+		s.startMu.Lock()
+		err := s.startLocked(runCtx)
+		s.startMu.Unlock()
+
+		if err != nil && warnOnFail && runCtx.Err() == nil {
+			s.logger.Warn("background marimo pre-warm failed", "err", err)
+		}
+
+		s.mu.Lock()
+		s.startErr = err
+		if s.startDone == done {
+			s.startDone = nil
+			s.startCancel = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	return done
 }
 
 func (s *Supervisor) startLocked(ctx context.Context) error {
 	s.stopLocked()
 	if err := ctx.Err(); err != nil {
+		s.setStopped()
 		return err
 	}
 
@@ -190,8 +281,12 @@ func (s *Supervisor) startLocked(ctx context.Context) error {
 	s.exited = exited
 	s.mu.Unlock()
 
-	startCtx, cancel := context.WithTimeout(ctx, s.cfg.MarimoStartupTimeout)
-	defer cancel()
+	startCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		startCtx, cancel = context.WithTimeout(ctx, s.cfg.MarimoStartupTimeout)
+		defer cancel()
+	}
 
 	port, err := s.waitForPortFile(startCtx, portFile, exited)
 	if err != nil {
@@ -309,30 +404,40 @@ func isAllowedMarimoEnvKey(key string) bool {
 
 // AllowedOrigins returns the explicit HTTP/WebSocket origins allowed to access the marimo sidecar.
 func AllowedOrigins(cfg config.Config) []string {
-	if cfg.Port <= 0 {
+	if cfg.Port <= 0 && len(cfg.AllowedOrigins) == 0 {
 		return nil
 	}
-	port := strconv.Itoa(cfg.Port)
-	origins := []string{
-		"http://" + net.JoinHostPort("127.0.0.1", port),
-		"http://" + net.JoinHostPort("localhost", port),
-		"http://" + net.JoinHostPort("::1", port),
+	var origins []string
+	seen := make(map[string]struct{}, 4+len(cfg.AllowedOrigins))
+	if cfg.Port > 0 {
+		port := strconv.Itoa(cfg.Port)
+		origins = appendUniqueOrigin(origins, seen, "http://"+net.JoinHostPort("127.0.0.1", port))
+		origins = appendUniqueOrigin(origins, seen, "http://"+net.JoinHostPort("localhost", port))
+		origins = appendUniqueOrigin(origins, seen, "http://"+net.JoinHostPort("::1", port))
+
+		host := strings.TrimSpace(cfg.Host)
+		if cfg.AllowNonLoopback && host != "" && host != "0.0.0.0" && host != "::" {
+			candidate := "http://" + net.JoinHostPort(strings.Trim(host, "[]"), port)
+			origins = appendUniqueOrigin(origins, seen, candidate)
+		}
 	}
-	host := strings.TrimSpace(cfg.Host)
-	if cfg.AllowNonLoopback && host != "" && host != "0.0.0.0" && host != "::" {
-		candidate := "http://" + net.JoinHostPort(strings.Trim(host, "[]"), port)
-		seen := false
-		for _, existing := range origins {
-			if strings.EqualFold(existing, candidate) {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			origins = append(origins, candidate)
-		}
+	for _, origin := range cfg.AllowedOrigins {
+		origins = appendUniqueOrigin(origins, seen, origin)
 	}
 	return origins
+}
+
+func appendUniqueOrigin(origins []string, seen map[string]struct{}, origin string) []string {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" {
+		return origins
+	}
+	key := strings.ToLower(trimmed)
+	if _, exists := seen[key]; exists {
+		return origins
+	}
+	seen[key] = struct{}{}
+	return append(origins, trimmed)
 }
 
 func (s *Supervisor) resolveCommand(portFile string, origins []string) (string, []string, error) {
@@ -361,7 +466,7 @@ func (s *Supervisor) resolveCommand(portFile string, origins []string) (string, 
 }
 
 func (s *Supervisor) waitForPortFile(ctx context.Context, path string, exited <-chan struct{}) (int, error) {
-	ticker := time.NewTicker(50 * time.Millisecond)
+	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -381,7 +486,7 @@ func (s *Supervisor) waitForPortFile(ctx context.Context, path string, exited <-
 }
 
 func (s *Supervisor) waitHealthy(ctx context.Context, target *url.URL, token string, exited <-chan struct{}) error {
-	ticker := time.NewTicker(75 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 
 	client := &http.Client{
