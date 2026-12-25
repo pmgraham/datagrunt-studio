@@ -1,0 +1,92 @@
+name: Release Tag & GitHub Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "worker/studio_worker/**"
+      - "worker/pyproject.toml"
+      - "Dockerfile"
+  workflow_dispatch:
+    inputs:
+      part:
+        description: "Semver bump part (auto detects from HEAD commit message)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create release tag and GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether HEAD already carries a release tag
+        id: tagcheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          EXISTING_TAGS="$(git tag --points-at HEAD)"
+          if [[ -n "$EXISTING_TAGS" ]]; then
+            echo "HEAD is already tagged ($(echo "$EXISTING_TAGS" | tr '\n' ' ')); skipping duplicate release."
+            echo "already_tagged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_tagged=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute next bare-semver release tag
+        id: version
+        if: steps.tagcheck.outputs.already_tagged != 'true'
+        env:
+          PART: ${{ inputs.part || 'auto' }}
+        run: |
+          set -euo pipefail
+          COMMIT_MSG="$(git log -1 --pretty=%B)" \
+            python3 scripts/ci/compute_next_release.py \
+            --part "$PART" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Create annotated tag and publish GitHub Release
+        if: steps.tagcheck.outputs.already_tagged != 'true' && steps.version.outputs.bump != 'skip'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_TAG: ${{ steps.version.outputs.next_tag }}
+          PREV_TAG: ${{ steps.version.outputs.current_tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$NEXT_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid bare-semver tag: $NEXT_TAG"
+            exit 1
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="github-actions[bot]@users.noreply.github.com" \
+              tag -a "$NEXT_TAG" "$TARGET_SHA" -m "Release $NEXT_TAG"
+          git push origin "$NEXT_TAG"
+          ARGS=(release create "$NEXT_TAG" --title "$NEXT_TAG" --target "$TARGET_SHA" --generate-notes --latest)
+          if [[ -n "$PREV_TAG" ]]; then
+            ARGS+=(--notes-start-tag "$PREV_TAG")
+          fi
+          gh "${ARGS[@]}"
