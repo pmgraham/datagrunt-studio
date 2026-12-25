@@ -336,6 +336,19 @@ func (s *Server) handleWorkspaceNotebooks(w http.ResponseWriter, r *http.Request
 	s.render(w, r, http.StatusOK, ui.WorkspaceModeNav("notebooks", true), ui.NotebooksRail(nbVM, true))
 }
 
+func (s *Server) handleNotebooksRail(w http.ResponseWriter, r *http.Request) {
+	if !s.marimoAvailable() {
+		http.Error(w, "Notebooks disabled", http.StatusServiceUnavailable)
+		return
+	}
+	file := strings.TrimSpace(r.URL.Query().Get("file"))
+	if file != "" && !validNotebookNameRe.MatchString(file) {
+		file = ""
+	}
+	nbVM := s.buildNotebooksVM(file, nil)
+	s.render(w, r, http.StatusOK, ui.NotebooksRail(nbVM, false))
+}
+
 func (s *Server) handleSelectNotebook(w http.ResponseWriter, r *http.Request) {
 	if !s.marimoAvailable() {
 		s.setToastTrigger(w, "Notebooks are disabled (STUDIO_MARIMO_ENABLED=0)", "error", nil)

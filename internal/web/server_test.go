@@ -2226,3 +2226,137 @@ func TestPrewarmNotebooks(t *testing.T) {
 		})
 	}
 }
+
+func TestNotebooksRailRefreshEndpoint(t *testing.T) {
+	t.Run("disabled_returns_503", func(t *testing.T) {
+		cfg := config.Config{
+			Host:           "127.0.0.1",
+			Port:           3000,
+			DataDir:        t.TempDir(),
+			NotebooksDir:   t.TempDir(),
+			MarimoEnabled:  false,
+			MaxUploadBytes: 10 * 1024 * 1024,
+			QueryTimeout:   5 * time.Second,
+			IngestTimeout:  10 * time.Second,
+		}
+		srv := web.NewServer(cfg, &fakeWorker{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks-control/rail", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 when marimo disabled, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("enabled_renders_rail_without_oob_or_side_effects", func(t *testing.T) {
+		notebooksDir := t.TempDir()
+		_ = os.Chmod(notebooksDir, 0o700)
+		dataDir := t.TempDir()
+		_ = os.Chmod(dataDir, 0o700)
+
+		for _, name := range []string{"renamed_analysis.py", "other.py"} {
+			if err := os.WriteFile(filepath.Join(notebooksDir, name), []byte("import marimo\napp = marimo.App()\n"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+
+		fw := &fakeWorker{}
+		fm := &fakeMarimo{}
+		cfg := config.Config{
+			Host:                 "127.0.0.1",
+			Port:                 3000,
+			DataDir:              dataDir,
+			NotebooksDir:         notebooksDir,
+			MarimoEnabled:        true,
+			MarimoStartupTimeout: 5 * time.Second,
+			MaxUploadBytes:       10 * 1024 * 1024,
+			QueryTimeout:         5 * time.Second,
+			IngestTimeout:        10 * time.Second,
+		}
+		srv := web.NewServer(cfg, fw, slog.New(slog.NewTextHandler(io.Discard, nil)), web.WithMarimo(fm))
+
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks-control/rail?file=renamed_analysis.py", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for /notebooks-control/rail?file=renamed_analysis.py, got %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `id="notebooks-rail"`) {
+			t.Fatalf("expected id=\"notebooks-rail\" in body, got: %s", body)
+		}
+		if strings.Contains(body, "hx-swap-oob") {
+			t.Fatalf("expected rail refresh response NOT to contain hx-swap-oob, got: %s", body)
+		}
+		if !strings.Contains(body, "renamed_analysis.py") || !strings.Contains(body, "other.py") {
+			t.Fatalf("expected both notebooks in rail response, got: %s", body)
+		}
+		if trig := rec.Header().Get("HX-Trigger"); trig != "" {
+			t.Fatalf("expected empty HX-Trigger header, got %q", trig)
+		}
+		if fw.syncParquetCalls != 0 {
+			t.Fatalf("expected syncParquetCalls == 0, got %d", fw.syncParquetCalls)
+		}
+		if fm.started != 0 {
+			t.Fatalf("expected fm.started == 0, got %d", fm.started)
+		}
+
+		cards := strings.Split(body, "rounded-lg border")
+		foundActive := false
+		for _, card := range cards[1:] {
+			if strings.Contains(card, "renamed_analysis.py") {
+				if strings.Contains(card, "bg-accent-soft") {
+					foundActive = true
+				}
+				break
+			}
+		}
+		if !foundActive {
+			t.Fatalf("expected renamed_analysis.py card to have active bg-accent-soft class, got: %s", body)
+		}
+
+		// Invalid traversal file query parameter is safely ignored.
+		travRec := httptest.NewRecorder()
+		srv.ServeHTTP(travRec, httptest.NewRequest(http.MethodGet, testOrigin+"/notebooks-control/rail?file="+url.QueryEscape("../evil.py"), nil))
+		if travRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for traversal query param, got %d: %s", travRec.Code, travRec.Body.String())
+		}
+		travBody := travRec.Body.String()
+		if strings.Contains(travBody, "../evil.py") {
+			t.Fatalf("rail response must not echo traversal filename ../evil.py, got: %s", travBody)
+		}
+		if !strings.Contains(travBody, "renamed_analysis.py") || !strings.Contains(travBody, "other.py") {
+			t.Fatalf("expected rail fallback to list real notebooks, got: %s", travBody)
+		}
+		if fw.syncParquetCalls != 0 {
+			t.Fatalf("expected syncParquetCalls == 0 after traversal request, got %d", fw.syncParquetCalls)
+		}
+		if fm.started != 0 {
+			t.Fatalf("expected fm.started == 0 after traversal request, got %d", fm.started)
+		}
+	})
+}
+
+func TestAppJSNotebooksRenameSyncHooks(t *testing.T) {
+	raw, err := fs.ReadFile(ui.StaticFS(), "app.js")
+	if err != nil {
+		t.Fatalf("failed to read embedded app.js: %v", err)
+	}
+	content := string(raw)
+
+	required := []string{
+		"/notebooks-control/rail",
+		"/notebooks/api/kernel/rename",
+		"/notebooks/api/files/move",
+		"isMarimoFileMutationUrl",
+		"refreshNotebooksRail",
+		"__studioHistoryPatched",
+		"__studioFetchPatched",
+	}
+	for _, needle := range required {
+		if !strings.Contains(content, needle) {
+			t.Errorf("app.js missing required substring %q", needle)
+		}
+	}
+	if strings.Contains(content, ".innerHTML") {
+		t.Errorf("app.js must not use .innerHTML property access or assignment")
+	}
+}

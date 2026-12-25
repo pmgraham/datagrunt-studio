@@ -99,6 +99,7 @@ func NewServer(cfg config.Config, client worker.Client, logger *slog.Logger, opt
 	mux.HandleFunc("GET /workspace/tabular", s.handleWorkspaceTabular)
 	mux.HandleFunc("GET /workspace/pdf", s.handleWorkspacePDF)
 	mux.HandleFunc("GET /workspace/notebooks", s.handleWorkspaceNotebooks)
+	mux.HandleFunc("GET /notebooks-control/rail", s.handleNotebooksRail)
 	mux.HandleFunc("GET /notebooks-control/select", s.handleSelectNotebook)
 	mux.HandleFunc("POST /notebooks-control/create", s.handleCreateNotebook)
 	mux.HandleFunc("DELETE /notebooks-control/files/{name}", s.handleDeleteNotebook)
