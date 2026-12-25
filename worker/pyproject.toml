@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "datagrunt-studio-worker"
-version = "0.4.0"
+version = "0.7.0"
 description = "Managed Python worker wrapping Datagrunt and DuckDB for Datagrunt Studio"
 license = "MIT"
 authors = [{ name = "Martin Graham" }]

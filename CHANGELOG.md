@@ -8,6 +8,105 @@ Release tags use bare semver (`0.1.0`, no `v` prefix).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
+Eliminates Notebooks cold-start and first-render latency (locally and on Cloud
+Run) and adds Cloud Run deployment support.
+
+### Added
+- **Added:** `STUDIO_MARIMO_PREWARM` (default `1`) pre-warms `marimo edit`,
+  Parquet sync, and `welcome_studio.py` seeding in the background at server boot
+  with single-flight coalescing (`Supervisor.Warmup`, context-aware
+  `EnsureStarted`) ([#150](https://github.com/pmgraham/datagrunt-studio/pull/150),
+  closes [#151](https://github.com/pmgraham/datagrunt-studio/issues/151)).
+- **Added:** `STUDIO_ALLOWED_ORIGINS` allowlist validation and forwarding to
+  marimo `--allow-origins` for reverse-proxied WebSockets on Cloud Run
+  ([#150](https://github.com/pmgraham/datagrunt-studio/pull/150)).
+- **Added:** 8 MiB sequential chunked dataset uploads
+  (`/datasets/upload/init`, `/chunk`, `/complete`) for Cloud Run request size
+  limits ([#150](https://github.com/pmgraham/datagrunt-studio/pull/150)).
+- **Added:** Optimistic Notebooks shell switch and accessible indeterminate
+  loading spinner overlay while marimo starts and loads
+  ([#150](https://github.com/pmgraham/datagrunt-studio/pull/150)).
+
+### Changed
+- **Changed:** Extracted `write_port_file` into stdlib-only
+  `studio_worker.config` so `marimo_launcher.py` avoids importing FastAPI,
+  uvicorn, DuckDB, and Datagrunt (~99 MB lower launcher RSS, `0.314s` → `0.027s`
+  port write) ([#150](https://github.com/pmgraham/datagrunt-studio/pull/150)).
+- **Changed:** Added pooled `http.Transport` (`MaxIdleConnsPerHost: 64`,
+  `DisableCompression: true`) on the marimo reverse proxy, immutable 1-year
+  `Cache-Control` for `/notebooks/assets/*`, tighter readiness poll ticks
+  (`20ms`/`25ms`), concurrent Parquet sync + startup in notebook handlers,
+  double-checked locking in `StudioSession.ensure_seeded()`, and
+  `--compile-bytecode` in `Dockerfile`
+  ([#150](https://github.com/pmgraham/datagrunt-studio/pull/150)).
+
+## [0.6.0] - 2026-12-22
+
+Adds the managed **marimo notebook sidecar** under `/notebooks/` with live
+Parquet synchronization and persistent DuckDB sessions across restarts.
+
+### Added
+- **Added:** Managed loopback `marimo edit` sidecar behind a per-launch random
+  token with same-origin HTTP/WebSocket reverse proxy and native `NotebooksRail`
+  sidebar ([#136](https://github.com/pmgraham/datagrunt-studio/pull/136)).
+- **Added:** Dynamic `_studio_data/manifest.json` watching and automatic Parquet
+  sync on mutations
+  ([#138](https://github.com/pmgraham/datagrunt-studio/pull/138)).
+
+### Changed
+- **Changed:** Persisted imported DuckDB datasets across worker and container
+  restarts ([#140](https://github.com/pmgraham/datagrunt-studio/pull/140)).
+- **Changed:** Mounted marimo Parquet views on `duckdb.default_connection()`
+  ([#144](https://github.com/pmgraham/datagrunt-studio/pull/144)).
+- **Changed:** Raised default Apple Container memory to `4G` and made Parquet
+  sync idempotent via registry version tracking
+  ([#146](https://github.com/pmgraham/datagrunt-studio/pull/146)).
+
+## [0.5.0] - 2026-12-10
+
+Introduces **PDF Studio** (extraction and AI schema rationalization), a secure
+provider API key manager, and security hardening across Go and Python layers.
+
+### Added
+- **Added:** Deterministic PDF extraction (OCR modes, DPI, password, page
+  previews, figures, tables, structured elements, bundle export) and typed AI
+  schema rationalization with provenance citations and optional 2-model
+  consensus ([#107](https://github.com/pmgraham/datagrunt-studio/pull/107)).
+- **Added:** Private `0600` AI provider API key manager in `STUDIO_SECRETS_DIR`,
+  live model picker, and fast rationalization defaults
+  ([#109](https://github.com/pmgraham/datagrunt-studio/pull/109)).
+
+### Security
+- **Changed:** Isolated API key storage outside DuckDB's `allowed_directories`
+  sandbox, added `Host` header DNS-rebinding guard, hardened worker auth, and
+  tightened CI checks
+  ([#112](https://github.com/pmgraham/datagrunt-studio/pull/112)).
+
+### Fixed
+- **Fixed:** Rendered HTMX JSON data blocks in hidden divs instead of script
+  tags ([#113](https://github.com/pmgraham/datagrunt-studio/pull/113)) and
+  showed normalized or original columns in import preview
+  ([#115](https://github.com/pmgraham/datagrunt-studio/pull/115)).
+
+## [0.4.0] - 2026-12-09
+
+Replaces the Next.js/FastAPI prototype with a single-binary **Go + `templ` +
+HTMX + Tailwind CSS** server supervising a managed Python worker wrapping
+`datagrunt` and DuckDB.
+
+### Changed
+- **Changed:** Zero Node.js runtime architecture overhaul with embedded Tailwind
+  CSS & HTMX, strict CSP/CSRF/Host validation, pure Go Clean/Join SQL generator,
+  and loopback-only managed Python worker behind a per-launch random
+  `X-Worker-Token`
+  ([#99](https://github.com/pmgraham/datagrunt-studio/pull/99)).
+
+### Fixed
+- **Fixed:** Preserved search input focus during live row filtering via OOB
+  updates ([#103](https://github.com/pmgraham/datagrunt-studio/pull/103)).
+
 ## [0.3.0] - 2026-07-26
 
 Adds one opt-in control. `POST /gcs/export` already limited destinations to
