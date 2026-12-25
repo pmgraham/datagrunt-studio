@@ -166,12 +166,70 @@
     return null;
   }
 
+  const MARIMO_FILE_MUTATION_PATHS = new Set([
+    "/notebooks/api/kernel/rename",
+    "/notebooks/api/files/move",
+    "/notebooks/api/files/create",
+    "/notebooks/api/files/delete",
+    "/notebooks/api/files/copy",
+    "/notebooks/api/kernel/save",
+  ]);
+  let railRefreshSeq = 0;
+
   function notebookFilenameFromUrl(url) {
     try {
       const parsed = new URL(url, window.location.href);
-      return parsed.searchParams.get("file") || "";
+      const raw = parsed.searchParams.get("file") || "";
+      return raw ? raw.split(/[\\/]/).pop() || "" : "";
     } catch (_) {
       return "";
+    }
+  }
+
+  function isMarimoFileMutationUrl(rawUrl, baseHref) {
+    if (!rawUrl) return false;
+    try {
+      const parsed = new URL(rawUrl, baseHref || window.location.href);
+      if (parsed.origin !== window.location.origin) return false;
+      return MARIMO_FILE_MUTATION_PATHS.has(parsed.pathname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function extractFilenameFromMutationBody(body) {
+    if (typeof body !== "string" || !body) return "";
+    try {
+      const data = JSON.parse(body);
+      if (!data || typeof data !== "object") return "";
+      for (const key of ["filename", "dst_path", "new_path"]) {
+        const val = data[key];
+        if (typeof val === "string") {
+          const trimmed = val.trim();
+          if (trimmed) return trimmed.split(/[\\/]/).pop() || "";
+        }
+      }
+    } catch (_) {
+      return "";
+    }
+    return "";
+  }
+
+  async function refreshNotebooksRail(activeFilename) {
+    const seq = ++railRefreshSeq;
+    const url = activeFilename
+      ? "/notebooks-control/rail?file=" + encodeURIComponent(activeFilename)
+      : "/notebooks-control/rail";
+    try {
+      const resp = await fetch(url, { credentials: "same-origin" });
+      if (seq !== railRefreshSeq || !resp.ok) return;
+      const html = await resp.text();
+      if (seq !== railRefreshSeq) return;
+      if (document.getElementById("notebooks-rail")) {
+        htmx.swap("#notebooks-rail", html, { swapStyle: "outerHTML" });
+      }
+    } catch (_) {
+      // Non-fatal background rail refresh; next mutation or reload resyncs.
     }
   }
 
@@ -184,6 +242,26 @@
     if (activeName) {
       const display = filename || notebookFilenameFromUrl(url || "");
       activeName.textContent = display || "Marimo Notebooks";
+    }
+  }
+
+  function syncMarimoFrameState(frame, refreshRail, hintFilename) {
+    try {
+      const win = frame && frame.contentWindow;
+      if (!win) return;
+      const currentPath = extractSameOriginNotebookPath(win.location.href, window.location.href);
+      const activeFile = hintFilename || (currentPath ? notebookFilenameFromUrl(currentPath) : "");
+      if (currentPath) {
+        frame.dataset.loadedUrl = currentPath;
+        syncMarimoHeader(currentPath, activeFile);
+      } else if (activeFile) {
+        syncMarimoHeader(frame.dataset.loadedUrl || "", activeFile);
+      }
+      if (refreshRail) {
+        refreshNotebooksRail(activeFile);
+      }
+    } catch (_) {
+      // Ignore transient about:blank or cross-origin frames safely.
     }
   }
 
@@ -201,10 +279,49 @@
       const doc = frame.contentDocument;
       if (!win || !doc) return;
 
-      const currentPath = extractSameOriginNotebookPath(win.location.href, window.location.href);
-      if (currentPath) {
-        frame.dataset.loadedUrl = currentPath;
-        syncMarimoHeader(currentPath, "");
+      syncMarimoFrameState(frame, false, "");
+
+      if (!win.__studioHistoryPatched && win.history) {
+        if (typeof win.history.replaceState === "function") {
+          const origReplaceState = win.history.replaceState;
+          win.history.replaceState = function () {
+            const ret = origReplaceState.apply(win.history, arguments);
+            syncMarimoFrameState(frame, false, "");
+            return ret;
+          };
+        }
+        if (typeof win.history.pushState === "function") {
+          const origPushState = win.history.pushState;
+          win.history.pushState = function () {
+            const ret = origPushState.apply(win.history, arguments);
+            syncMarimoFrameState(frame, false, "");
+            return ret;
+          };
+        }
+        win.__studioHistoryPatched = true;
+      }
+
+      if (!win.__studioFetchPatched && typeof win.fetch === "function") {
+        const origFetch = win.fetch.bind(win);
+        win.fetch = function (input, init) {
+          const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+          const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+          const shouldSync =
+            method === "POST" &&
+            isMarimoFileMutationUrl(reqUrl, doc.baseURI || win.location.href);
+          const hintFilename = shouldSync
+            ? extractFilenameFromMutationBody(init && init.body)
+            : "";
+          const promise = origFetch(input, init);
+          if (!shouldSync) return promise;
+          return promise.then((resp) => {
+            if (resp && resp.ok) {
+              window.setTimeout(() => syncMarimoFrameState(frame, true, hintFilename), 0);
+            }
+            return resp;
+          });
+        };
+        win.__studioFetchPatched = true;
       }
 
       if (!win.__studioOpenPatched && typeof win.open === "function") {
