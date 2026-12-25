@@ -104,19 +104,34 @@ func TestBuildMarimoNotebookStructureAndMultipleSchemas(t *testing.T) {
 	if !strings.Contains(nb, "return (Path, duckdb, json, mo, pl, studio_manifest)") {
 		t.Fatalf("missing cell 1 return tuple:\n%s", nb)
 	}
-	if !strings.Contains(nb, "def _(Path, duckdb, json, mo, studio_manifest):") || !strings.Contains(nb, "return (con,)") {
+	if !strings.Contains(nb, "@app.cell\ndef _():") {
+		t.Fatalf("expected cell 1 with bare @app.cell decorator:\n%s", nb)
+	}
+	if strings.Contains(nb, "disabled=True") {
+		t.Fatalf("notebook must not contain disabled=True:\n%s", nb)
+	}
+	cell2Marker := "@app.cell(hide_code=True)\ndef studio_protected_setup(Path, duckdb, json, mo, studio_manifest):"
+	cell2Start := strings.Index(nb, cell2Marker)
+	if cell2Start < 0 || !strings.Contains(nb, "return (con,)") {
 		t.Fatalf("missing cell 2 signature/return:\n%s", nb)
 	}
-	cell2Marker := "def _(Path, duckdb, json, mo, studio_manifest):"
-	cell2Start := strings.Index(nb, cell2Marker)
 	cell2Rest := nb[cell2Start:]
-	cell2End := strings.Index(cell2Rest, "@app.cell")
-	if cell2End < 0 {
+	nextCellOffset := strings.Index(cell2Rest[len(cell2Marker):], "@app.cell")
+	if nextCellOffset < 0 {
 		t.Fatalf("missing cell 3 after cell 2:\n%s", nb)
 	}
-	cell2 := cell2Rest[:cell2End]
-	if !strings.Contains(cell2, "con = duckdb.default_connection()") {
-		t.Fatalf("expected cell 2 to contain `con = duckdb.default_connection()`:\n%s", cell2)
+	cell2 := cell2Rest[:len(cell2Marker)+nextCellOffset]
+	for _, want := range []string{
+		"Protected Studio setup cell",
+		"mo.callout(",
+		`kind="neutral"`,
+		`title="Protected · Studio Dataset Bridge"`,
+		"Show code",
+		"con = duckdb.default_connection()",
+	} {
+		if !strings.Contains(cell2, want) {
+			t.Fatalf("expected cell 2 to contain %q:\n%s", want, cell2)
+		}
 	}
 	if strings.Contains(cell2, "con = duckdb.connect()") {
 		t.Fatalf("cell 2 must not contain `con = duckdb.connect()`:\n%s", cell2)
@@ -124,7 +139,7 @@ func TestBuildMarimoNotebookStructureAndMultipleSchemas(t *testing.T) {
 	if !strings.Contains(nb, "_manifest_path = Path(studio_manifest())") {
 		t.Fatalf("missing manifest path resolution in cell 2:\n%s", nb)
 	}
-	if !strings.Contains(nb, "def _(con, mo):") || !strings.Contains(nb, "return (df,)") {
+	if !strings.Contains(nb, "@app.cell\ndef _(con, mo):") || !strings.Contains(nb, "return (df,)") {
 		t.Fatalf("missing cell 3 signature/return:\n%s", nb)
 	}
 	if !strings.Contains(nb, "mo.md(") || !strings.Contains(nb, "### Available datasets") || !strings.Contains(nb, "No datasets synced yet.") {
@@ -332,6 +347,18 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 outputs, defs = mod.app.run()
 con = defs["con"]
+
+cell_data = list(mod.app._cell_manager.cell_data())
+setup_cells = [cd for cd in cell_data if cd.name == "studio_protected_setup"]
+assert len(setup_cells) == 1, f"expected studio_protected_setup cell, got: {[cd.name for cd in cell_data]!r}"
+setup_cd = setup_cells[0]
+assert setup_cd.config.hide_code is True, f"expected hide_code=True, got: {setup_cd.config!r}"
+assert setup_cd.config.disabled is False, f"expected disabled=False, got: {setup_cd.config!r}"
+
+assert any(
+    "Protected · Studio Dataset Bridge" in getattr(o, "text", str(o))
+    for o in outputs
+), f"missing Protected · Studio Dataset Bridge callout in outputs: {outputs!r}"
 
 rows1 = con.execute("SELECT id, label FROM imported.added_after ORDER BY id").fetchall()
 assert rows1 == [(1, "alpha"), (2, "beta")], f"unexpected added_after rows: {rows1!r}"

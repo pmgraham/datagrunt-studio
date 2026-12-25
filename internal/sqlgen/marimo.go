@@ -57,8 +57,10 @@ func BuildMarimoNotebook(datasets []SyncedDatasetRef, sql string) string {
 	b.WriteString("    return (Path, duckdb, json, mo, pl, studio_manifest)\n\n\n")
 
 	// Cell 2: connect DuckDB, mount Parquet datasets from manifest, and render summary
-	b.WriteString("@app.cell\n")
-	b.WriteString("def _(Path, duckdb, json, mo, studio_manifest):\n")
+	b.WriteString("@app.cell(hide_code=True)\n")
+	b.WriteString("def studio_protected_setup(Path, duckdb, json, mo, studio_manifest):\n")
+	b.WriteString("    # Protected Studio setup cell: mounts synced Parquet datasets into DuckDB.\n")
+	b.WriteString("    # Avoid editing unless customizing table mounting; use \"Show code\" to inspect.\n")
 	b.WriteString("    _notebook_dir = Path(__file__).resolve().parent\n")
 	b.WriteString("    _data_dir = (_notebook_dir / \"_studio_data\").resolve()\n")
 	b.WriteString("    _manifest_path = Path(studio_manifest())\n")
@@ -150,7 +152,12 @@ func BuildMarimoNotebook(datasets []SyncedDatasetRef, sql string) string {
 	b.WriteString("        if \"_studio_data/\" in (_vsql or \"\") and (_vs.lower(), _vn.lower()) not in _active_views:\n")
 	b.WriteString("            con.execute(f\"DROP VIEW IF EXISTS {_quote_seg(_vs)}.{_quote_seg(_vn)}\")\n\n")
 	b.WriteString("    _md = \"\\n\".join(_md_lines) if _md_lines else \"No datasets synced yet.\"\n")
-	b.WriteString("    mo.md(_md)\n")
+	b.WriteString("    _footer = \"\\n\\n*Auto-managed by Datagrunt Studio (code hidden). Use **Show code** on this cell to inspect or edit.*\"\n")
+	b.WriteString("    mo.callout(\n")
+	b.WriteString("        mo.md(_md + _footer),\n")
+	b.WriteString("        kind=\"neutral\",\n")
+	b.WriteString("        title=\"Protected · Studio Dataset Bridge\",\n")
+	b.WriteString("    )\n")
 	b.WriteString("    return (con,)\n\n\n")
 
 	// Cell 3: execute initial SQL query via mo.sql without f-string interpolation
