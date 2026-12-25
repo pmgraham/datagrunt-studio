@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from studio_worker import datagrunt_service as svc
@@ -33,19 +34,23 @@ class StudioSession:
         self._registry = SessionRegistry(self._engine, metadata_path=self.db_dir / "registry.json")
         self.pdfs = PDFRegistry()
         self._seeded = False
+        self._seed_lock = threading.Lock()
         self.last_synced_version: int | None = None
 
     def ensure_seeded(self) -> None:
-        if not self._seeded:
-            self._seeded = True
-            try:
-                if self._engine.list_tables():
-                    self._registry.restore()
-                else:
-                    self.seed()
-            except Exception:
-                self._seeded = False
-                raise
+        if self._seeded:
+            return
+        with self._seed_lock:
+            if not self._seeded:
+                try:
+                    if self._engine.list_tables():
+                        self._registry.restore()
+                    else:
+                        self.seed()
+                    self._seeded = True
+                except Exception:
+                    self._seeded = False
+                    raise
 
     @property
     def engine(self) -> QueryEngine:
@@ -58,7 +63,6 @@ class StudioSession:
         return self._registry
 
     def seed(self) -> None:
-        self._seeded = True
         self.last_synced_version = None
         self.pdfs.clear()
         self._registry.reset()
@@ -72,6 +76,7 @@ class StudioSession:
         if xlsx.exists():
             for result in svc.parse_excel(xlsx, self.parquet_dir):
                 self._registry.add_from_parquet("q4_forecast.xlsx", "excel", result.parquet_path, result.sheet)
+        self._seeded = True
 
     def close(self) -> None:
         self.pdfs.clear()

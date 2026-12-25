@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,6 +81,30 @@ def _parse_int_env(name: str, default: int, *, minimum: int = 1) -> int:
     if val < minimum:
         raise RuntimeError(f"{name} must be >= {minimum}, got {val}")
     return val
+
+
+def write_port_file(path: Path, port: int) -> None:
+    """Atomically write a validated TCP port number to `path` with mode 0600."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Port must be in range 1..65535, got {port}")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    closed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            closed = True
+            fh.write(f"{port}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        if not closed:
+            os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_settings() -> Settings:

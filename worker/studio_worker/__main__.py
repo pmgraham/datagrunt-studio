@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import secrets
 import signal
 import socket
 import sys
@@ -14,6 +13,7 @@ from pathlib import Path
 import uvicorn
 
 from studio_worker.config import load_settings
+from studio_worker.config import write_port_file as _write_port_file
 from studio_worker.main import create_app
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -32,26 +32,6 @@ def _start_parent_watchdog() -> None:
 
     t = threading.Thread(target=_watch, name="parent-watchdog", daemon=True)
     t.start()
-
-
-def _write_port_file(path: Path, port: int) -> None:
-    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, flags, 0o600)
-    closed = False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            closed = True
-            fh.write(f"{port}\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        if not closed:
-            os.close(fd)
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def main(argv: list[str] | None = None) -> int:

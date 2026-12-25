@@ -9,7 +9,7 @@ A fast, local-first tabular and PDF workbench for exploring, extracting, rationa
 
 - **Go web server (`cmd/studio`, `internal/`)**: Serves the full UI (Tabular SQL, PDF Studio, and Notebooks workspaces), HTMX HTML fragments, strict CSP/CSRF/upload security middleware, pure Go Clean/Join SQL & Python/marimo code generation, and manages both Python sidecars.
 - **Managed Python worker (`worker/`)**: Runs strictly on loopback (`127.0.0.1:<ephemeral>`) behind a random per-launch `X-Worker-Token`. Wraps `datagrunt[pdf,rationalize]` for lossless tabular/PDF loading, AI schema rationalization (Gemini, Anthropic, OpenAI, Local Ollama, and optional 2-model consensus), and a sandboxed DuckDB session engine (`enable_external_access=false`).
-- **Managed marimo notebook sidecar (`internal/marimo/`, `worker/studio_worker/marimo_launcher.py`)**: Lazy-starts `marimo edit` on loopback with a per-launch random token and proxies HTTP + WebSocket traffic same-origin under `/notebooks/` inside a persistent Studio iframe. Active Studio tables sync as Parquet snapshots under `notebooks/_studio_data/` so notebooks can query them with DuckDB/Polars without DuckDB file-lock conflicts.
+- **Managed marimo notebook sidecar (`internal/marimo/`, `worker/studio_worker/marimo_launcher.py`)**: Pre-warms `marimo edit` in the background at server startup (`STUDIO_MARIMO_PREWARM=1`) on loopback with a per-launch random token and proxies HTTP + WebSocket traffic same-origin under `/notebooks/` inside a persistent Studio iframe. Active Studio tables sync as Parquet snapshots under `notebooks/_studio_data/` so notebooks can query them with DuckDB/Polars without DuckDB file-lock conflicts.
 - **Zero Node.js runtime**: Embedded Tailwind CSS (`app.css`) and vendored HTMX (`htmx.min.js`) ship inside the compiled Go binary via `go:embed`.
 
 ## Notebooks (marimo)
@@ -18,7 +18,9 @@ Switch to **Notebooks** in the top bar (or click **Open in Marimo** from the wor
 
 - `STUDIO_NOTEBOOKS_DIR`: Override the private `0700` notebook directory (defaults to `<STUDIO_DATA_DIR>/notebooks`).
 - `STUDIO_MARIMO_ENABLED=0`: Disable the Notebooks sidecar and `/notebooks/` proxy.
+- `STUDIO_MARIMO_PREWARM=0`: Defer marimo startup and initial Parquet/welcome-notebook sync until **Notebooks** is opened (defaults to `1` to pre-warm in the background at server boot).
 - `STUDIO_MARIMO_STARTUP_TIMEOUT`: Startup timeout in seconds (default `30`).
+- `STUDIO_ALLOWED_ORIGINS`: Comma-separated `http://` or `https://` origins (no wildcards, paths, queries, or fragments) allowed for marimo HTTP/WebSocket connections behind a reverse proxy.
 
 ## PDF Extraction & AI Schema Rationalization
 

@@ -2,18 +2,24 @@ package marimo
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -185,6 +191,65 @@ func TestAllowedOrigins(t *testing.T) {
 				"http://127.0.0.1:8080",
 				"http://localhost:8080",
 				"http://[::1]:8080",
+			},
+		},
+		{
+			name: "appends explicit allowed origins after defaults",
+			cfg: config.Config{
+				Host: "127.0.0.1",
+				Port: 3000,
+				AllowedOrigins: []string{
+					"https://studio.example.com",
+					"  https://app.example.com:8443  ",
+					"",
+				},
+			},
+			want: []string{
+				"http://127.0.0.1:3000",
+				"http://localhost:3000",
+				"http://[::1]:3000",
+				"https://studio.example.com",
+				"https://app.example.com:8443",
+			},
+		},
+		{
+			name: "deduplicates case-insensitively against defaults host and explicit entries",
+			cfg: config.Config{
+				Host:             "studio.internal",
+				Port:             8080,
+				AllowNonLoopback: true,
+				AllowedOrigins: []string{
+					"HTTP://LOCALHOST:8080",
+					"http://STUDIO.INTERNAL:8080",
+					"https://Extra.Example.com",
+					"HTTPS://extra.example.com",
+					"https://second.example.com",
+				},
+			},
+			want: []string{
+				"http://127.0.0.1:8080",
+				"http://localhost:8080",
+				"http://[::1]:8080",
+				"http://studio.internal:8080",
+				"https://Extra.Example.com",
+				"https://second.example.com",
+			},
+		},
+		{
+			name: "port zero returns explicit allowed origins when present",
+			cfg: config.Config{
+				Host: "127.0.0.1",
+				Port: 0,
+				AllowedOrigins: []string{
+					"https://studio.example.com",
+					"HTTPS://STUDIO.EXAMPLE.COM",
+					"   ",
+					"http://app.example.com:3000",
+				},
+			},
+			want: []string{
+				"https://studio.example.com",
+				"http://app.example.com:3000",
 			},
 		},
 	}
@@ -464,5 +529,373 @@ func TestSupervisorStartsRealMarimoAndProxiesHTTPAndWebSocket(t *testing.T) {
 	sup.Stop()
 	if got := sup.Status(); got != "stopped" {
 		t.Fatalf("status after Stop = %q, want %q", got, "stopped")
+	}
+}
+
+func setupFakeMarimo(t *testing.T, gated bool) (cfg config.Config, counterPath, startedPath string, release func()) {
+	t.Helper()
+
+	python3Path, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("python3 required for fake marimo shim: %v", err)
+	}
+
+	root := t.TempDir()
+	workerDir := filepath.Join(root, "worker")
+	binDir := filepath.Join(workerDir, ".venv", "bin")
+	dataDir := filepath.Join(root, "data")
+	notebooksDir := filepath.Join(dataDir, "notebooks")
+	for _, dir := range []string{binDir, notebooksDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	counterPath = filepath.Join(root, "invocations.log")
+	startedPath = filepath.Join(root, "started.flag")
+	gatePath := ""
+	if gated {
+		gatePath = filepath.Join(root, "release.gate")
+	}
+
+	shimPy := filepath.Join(workerDir, "fake_marimo.py")
+	pyScript := fmt.Sprintf(`import http.server
+import os
+import signal
+import sys
+import time
+
+COUNTER_PATH = %q
+STARTED_PATH = %q
+GATE_PATH = %q
+
+running = True
+
+def handle_term(signum, frame):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, handle_term)
+signal.signal(signal.SIGINT, handle_term)
+
+with open(COUNTER_PATH, "a", encoding="utf-8") as f:
+    f.write("1\n")
+    f.flush()
+
+with open(STARTED_PATH, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+    f.flush()
+
+port_file = None
+args = sys.argv[1:]
+for i, arg in enumerate(args):
+    if arg == "--port-file" and i + 1 < len(args):
+        port_file = args[i + 1]
+        break
+
+if GATE_PATH:
+    while running and not os.path.exists(GATE_PATH):
+        time.sleep(0.02)
+
+if not running:
+    sys.exit(0)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/notebooks/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+server.timeout = 0.05
+if port_file:
+    tmp = port_file + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(str(server.server_address[1]))
+        f.flush()
+    os.replace(tmp, port_file)
+
+while running:
+    server.handle_request()
+
+server.server_close()
+`, counterPath, startedPath, gatePath)
+	if err := os.WriteFile(shimPy, []byte(pyScript), 0o600); err != nil {
+		t.Fatalf("write fake_marimo.py: %v", err)
+	}
+
+	wrapper := filepath.Join(binDir, "python")
+	wrapperScript := fmt.Sprintf("#!/bin/sh\nexec %q %q \"$@\"\n", python3Path, shimPy)
+	if err := os.WriteFile(wrapper, []byte(wrapperScript), 0o700); err != nil {
+		t.Fatalf("write fake python wrapper: %v", err)
+	}
+
+	cfg = config.Config{
+		Host:                 "127.0.0.1",
+		Port:                 3000,
+		DataDir:              dataDir,
+		NotebooksDir:         notebooksDir,
+		WorkerDir:            workerDir,
+		MarimoEnabled:        true,
+		MarimoStartupTimeout: 10 * time.Second,
+	}
+	release = func() {
+		if gatePath == "" {
+			return
+		}
+		if err := os.WriteFile(gatePath, []byte("go"), 0o600); err != nil {
+			t.Errorf("write gate file: %v", err)
+		}
+	}
+	return cfg, counterPath, startedPath, release
+}
+
+func waitForFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s", timeout, path)
+}
+
+func waitForStatus(t *testing.T, sup *Supervisor, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if sup.Status() == want {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for status %q (got %q)", timeout, want, sup.Status())
+}
+
+func readInvocationCount(t *testing.T, counterPath string) int {
+	t.Helper()
+	raw, err := os.ReadFile(counterPath)
+	if err != nil {
+		t.Fatalf("read counter file %s: %v", counterPath, err)
+	}
+	lines := strings.Fields(string(raw))
+	return len(lines)
+}
+
+func TestSupervisorWarmupCoalescesWithEnsureStarted(t *testing.T) {
+	cfg, counterPath, startedPath, release := setupFakeMarimo(t, true)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sup := NewSupervisor(cfg, logger)
+	t.Cleanup(func() { sup.Stop() })
+
+	if got := sup.Status(); got != "idle" {
+		t.Fatalf("initial status = %q, want %q", got, "idle")
+	}
+
+	warmupStart := time.Now()
+	sup.Warmup(context.Background())
+	if elapsed := time.Since(warmupStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("Warmup blocked for %s, expected async return", elapsed)
+	}
+
+	waitForFile(t, startedPath, 5*time.Second)
+	waitForStatus(t, sup, "starting", 5*time.Second)
+
+	ensureErrCh := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ensureErrCh <- sup.EnsureStarted(ctx)
+	}()
+
+	select {
+	case err := <-ensureErrCh:
+		t.Fatalf("EnsureStarted returned before startup gate opened: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	release()
+
+	select {
+	case err := <-ensureErrCh:
+		if err != nil {
+			t.Fatalf("EnsureStarted failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for coalesced EnsureStarted to complete")
+	}
+
+	if got := sup.Status(); got != "running" {
+		t.Fatalf("status after warmup = %q, want %q", got, "running")
+	}
+	if count := readInvocationCount(t, counterPath); count != 1 {
+		t.Fatalf("fake marimo invocations = %d, want 1", count)
+	}
+
+	fastCtx, fastCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer fastCancel()
+	fastStart := time.Now()
+	if err := sup.EnsureStarted(fastCtx); err != nil {
+		t.Fatalf("EnsureStarted when warm failed: %v", err)
+	}
+	if elapsed := time.Since(fastStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("EnsureStarted when warm took %s, expected immediate return", elapsed)
+	}
+	if count := readInvocationCount(t, counterPath); count != 1 {
+		t.Fatalf("fake marimo invocations after warm EnsureStarted = %d, want 1", count)
+	}
+}
+
+func TestSupervisorEnsureStartedRespectsCallerContextWhileStartupContinues(t *testing.T) {
+	cfg, counterPath, startedPath, release := setupFakeMarimo(t, true)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sup := NewSupervisor(cfg, logger)
+	t.Cleanup(func() { sup.Stop() })
+
+	sup.Warmup(context.Background())
+	waitForFile(t, startedPath, 5*time.Second)
+	waitForStatus(t, sup, "starting", 5*time.Second)
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	start := time.Now()
+	err := sup.EnsureStarted(canceledCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("EnsureStarted(canceledCtx) err = %v, want %v", err, context.Canceled)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("EnsureStarted(canceledCtx) took %s, expected prompt return", elapsed)
+	}
+
+	deadlineCtx, cancelDeadline := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelDeadline()
+	start = time.Now()
+	err = sup.EnsureStarted(deadlineCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("EnsureStarted(deadlineCtx) err = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("EnsureStarted(deadlineCtx) took %s, expected prompt return", elapsed)
+	}
+
+	if got := sup.Status(); got != "starting" {
+		t.Fatalf("status after caller cancellation = %q, want %q", got, "starting")
+	}
+
+	release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sup.EnsureStarted(ctx); err != nil {
+		t.Fatalf("EnsureStarted after release failed: %v", err)
+	}
+	if got := sup.Status(); got != "running" {
+		t.Fatalf("status after release = %q, want %q", got, "running")
+	}
+	if count := readInvocationCount(t, counterPath); count != 1 {
+		t.Fatalf("fake marimo invocations = %d, want 1", count)
+	}
+}
+
+func TestSupervisorStopCancelsInFlightWarmup(t *testing.T) {
+	cfg, _, startedPath, _ := setupFakeMarimo(t, true)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sup := NewSupervisor(cfg, logger)
+
+	sup.Warmup(context.Background())
+	waitForFile(t, startedPath, 5*time.Second)
+	waitForStatus(t, sup, "starting", 5*time.Second)
+
+	stopped := make(chan struct{})
+	go func() {
+		sup.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Stop hung while cancelling in-flight Warmup")
+	}
+
+	if got := sup.Status(); got != "stopped" {
+		t.Fatalf("status after Stop = %q, want %q", got, "stopped")
+	}
+}
+
+func TestProxyHandlerTransportConfigAndGzipPassthrough(t *testing.T) {
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	if _, err := gzw.Write([]byte("compressed marimo payload")); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	wantBody := gzBuf.Bytes()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(wantBody)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(wantBody)
+	}))
+	defer backend.Close()
+
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("parse backend URL: %v", err)
+	}
+
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewProxyHandler(target, "secret-tok", false, discardLogger)
+
+	rp, ok := handler.(*httputil.ReverseProxy)
+	if !ok {
+		t.Fatalf("NewProxyHandler returned %T, want *httputil.ReverseProxy", handler)
+	}
+	tr, ok := rp.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("ReverseProxy.Transport is %T, want non-nil *http.Transport", rp.Transport)
+	}
+	if tr.MaxIdleConnsPerHost < 64 {
+		t.Errorf("Transport.MaxIdleConnsPerHost = %d, want >= 64", tr.MaxIdleConnsPerHost)
+	}
+	if !tr.DisableCompression {
+		t.Errorf("Transport.DisableCompression = %v, want true", tr.DisableCompression)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/notebooks/asset.js", nil)
+	req.Host = "127.0.0.1:3000"
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	resp := rec.Result()
+	defer resp.Body.Close()
+
+	gotBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want %q", got, "gzip")
+	}
+	if !bytes.Equal(gotBody, wantBody) {
+		t.Errorf("response body bytes = %x, want verbatim gzip %x", gotBody, wantBody)
 	}
 }

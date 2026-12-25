@@ -36,6 +36,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var serverOpts []web.ServerOption
+	if cfg.MarimoEnabled {
+		marimoSup := marimo.NewSupervisor(cfg, logger)
+		defer marimoSup.Stop()
+		if cfg.MarimoPrewarm {
+			marimoSup.Warmup(ctx)
+		}
+		serverOpts = append(serverOpts, web.WithMarimo(marimoSup))
+	}
+
 	sup := worker.NewSupervisor(cfg, logger)
 	client, err := sup.Start(ctx)
 	if err != nil {
@@ -44,14 +54,10 @@ func main() {
 	}
 	defer sup.Stop()
 
-	var serverOpts []web.ServerOption
-	if cfg.MarimoEnabled {
-		marimoSup := marimo.NewSupervisor(cfg, logger)
-		defer marimoSup.Stop()
-		serverOpts = append(serverOpts, web.WithMarimo(marimoSup))
-	}
-
 	studioHandler := web.NewServer(cfg, client, logger, serverOpts...)
+	if cfg.MarimoEnabled && cfg.MarimoPrewarm {
+		studioHandler.PrewarmNotebooks(ctx)
+	}
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           studioHandler,

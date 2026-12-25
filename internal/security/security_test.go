@@ -334,7 +334,7 @@ func TestHeadersMiddlewarePathScopedNotebooksAndControlRoutes(t *testing.T) {
 		wantCache string
 	}{
 		{"/notebooks/", "no-store"},
-		{"/notebooks/assets/app.js", "public, max-age=3600"},
+		{"/notebooks/assets/app.js", "public, max-age=31536000, immutable"},
 	}
 	for _, tc := range nbCases {
 		rec := httptest.NewRecorder()
@@ -520,6 +520,42 @@ func TestRateLimiterMiddlewareExemptsStaticAndNotebookAssets(t *testing.T) {
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 for exempt asset %s, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestValidateUploadExtension(t *testing.T) {
+	accepted := []string{
+		"sales.csv",
+		"data.tsv",
+		"report.xlsx",
+		"legacy.xls",
+		"warehouse.parquet",
+		"SALES.CSV",
+		"WORKBOOK.XLSX",
+		"../../data/sales.csv",
+	}
+	for _, name := range accepted {
+		if err := security.ValidateUploadExtension(name); err != nil {
+			t.Errorf("ValidateUploadExtension(%q) returned unexpected error: %v", name, err)
+		}
+	}
+
+	rejected := []string{
+		"malware.exe",
+		"document.pdf",
+		"notes.txt",
+		"README",
+		"../../etc/passwd",
+	}
+	for _, name := range rejected {
+		err := security.ValidateUploadExtension(name)
+		if err == nil {
+			t.Errorf("ValidateUploadExtension(%q) expected error, got nil", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "unsupported file extension") {
+			t.Errorf("ValidateUploadExtension(%q) error = %q, want substring %q", name, err.Error(), "unsupported file extension")
 		}
 	}
 }

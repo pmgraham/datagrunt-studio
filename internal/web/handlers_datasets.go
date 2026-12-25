@@ -3,9 +3,12 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -15,6 +18,159 @@ import (
 	"github.com/pmgraham/datagrunt-studio/internal/ui"
 	"github.com/pmgraham/datagrunt-studio/internal/worker"
 )
+
+const (
+	initUploadJSONMaxBytes     int64 = 4 << 10
+	completeUploadJSONMaxBytes int64 = 8 << 10
+	chunkBodyOverheadBytes     int64 = 1024
+)
+
+func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		s.logger.Error("json response encode failed", "err", err)
+	}
+}
+
+func decodeBoundedJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func buildValidatedUploadPart(filename string, r io.Reader) (worker.UploadPart, error) {
+	cleanName := security.SanitizeFilename(filename)
+	head := make([]byte, uploadMagicReadBytes)
+	n, readErr := io.ReadFull(r, head)
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		return worker.UploadPart{}, errors.New("Could not inspect uploaded file.")
+	}
+	head = head[:n]
+	if err := security.ValidateUpload(cleanName, head); err != nil {
+		return worker.UploadPart{}, err
+	}
+	return worker.UploadPart{
+		Filename: cleanName,
+		Reader:   io.MultiReader(bytes.NewReader(head), r),
+	}, nil
+}
+
+func (s *Server) handleInitChunkedUpload(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Filename string `json:"filename"`
+		Size     int64  `json:"size"`
+	}
+	if err := decodeBoundedJSON(w, r, initUploadJSONMaxBytes, &req); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid upload initialization request"})
+		return
+	}
+	uploadID, err := s.uploads.Init(req.Filename, req.Size, s.cfg.MaxUploadBytes)
+	if err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"upload_id":  uploadID,
+		"chunk_size": MaxUploadChunkBytes,
+	})
+}
+
+func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rawOffset := strings.TrimSpace(r.Header.Get("X-Chunk-Offset"))
+	if rawOffset == "" {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing X-Chunk-Offset header"})
+		return
+	}
+	offset, err := strconv.ParseInt(rawOffset, 10, 64)
+	if err != nil || offset < 0 {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid X-Chunk-Offset header"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, MaxUploadChunkBytes+chunkBodyOverheadBytes)
+	received, err := s.uploads.AppendChunk(id, offset, r.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) || errors.Is(err, errChunkTooLarge) {
+			s.writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "chunk exceeds maximum size"})
+			return
+		}
+		if errors.Is(err, errUploadNotFound) {
+			s.writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]int64{"received": received})
+}
+
+func (s *Server) handleCompleteChunkedUpload(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UploadIDs []string `json:"upload_ids"`
+	}
+	if err := decodeBoundedJSON(w, r, completeUploadJSONMaxBytes, &req); err != nil {
+		s.render(w, r, http.StatusBadRequest, ui.ImportDropzone("Invalid upload completion request."))
+		return
+	}
+	completed, err := s.uploads.TakeCompleted(req.UploadIDs)
+	if err != nil {
+		s.render(w, r, http.StatusBadRequest, ui.ImportDropzone(err.Error()))
+		return
+	}
+
+	closers := make([]io.Closer, 0, len(completed))
+	defer func() {
+		for _, c := range closers {
+			if closeErr := c.Close(); closeErr != nil {
+				s.logger.Warn("failed to close chunked upload temp file", "err", closeErr)
+			}
+		}
+		for _, item := range completed {
+			if remErr := os.Remove(item.Path); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				s.logger.Warn("failed to remove chunked upload temp file", "path", item.Path, "err", remErr)
+			}
+		}
+	}()
+
+	parts := make([]worker.UploadPart, 0, len(completed))
+	for _, item := range completed {
+		f, openErr := os.Open(item.Path)
+		if openErr != nil {
+			s.logger.Error("open completed upload failed", "path", item.Path, "err", openErr)
+			s.render(w, r, http.StatusBadRequest, ui.ImportDropzone("Could not read completed upload."))
+			return
+		}
+		closers = append(closers, f)
+
+		part, valErr := buildValidatedUploadPart(item.Filename, f)
+		if valErr != nil {
+			s.render(w, r, http.StatusBadRequest, ui.ImportDropzone(valErr.Error()))
+			return
+		}
+		parts = append(parts, part)
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.IngestTimeout)
+	defer cancel()
+
+	staged, err := s.worker.StageFiles(ctx, parts)
+	if err != nil {
+		s.logger.Error("stage chunked files failed", "err", err)
+		s.render(w, r, http.StatusBadRequest, ui.ImportDropzone(safeErrorMessage(err, "Could not preview uploaded file.")))
+		return
+	}
+	s.render(w, r, http.StatusOK, ui.ImportStagedPreview(staged))
+}
 
 func (s *Server) handleImportReset(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, http.StatusOK, ui.ImportDropzone(""))

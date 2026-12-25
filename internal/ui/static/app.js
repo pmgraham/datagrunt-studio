@@ -22,6 +22,26 @@
     }
   });
 
+  // Surface HTMX HTTP and network errors as visible toasts instead of failing silently.
+  document.addEventListener("htmx:responseError", (evt) => {
+    if (isNotebooksRequest(evt)) {
+      setNotebooksLoading(false);
+    }
+    const status = evt.detail && evt.detail.xhr ? evt.detail.xhr.status : 0;
+    const message =
+      status === 413
+        ? "Upload exceeds server size limit."
+        : "Request failed (HTTP " + status + ").";
+    showToast(message, "error");
+  });
+
+  document.addEventListener("htmx:sendError", (evt) => {
+    if (isNotebooksRequest(evt)) {
+      setNotebooksLoading(false);
+    }
+    showToast("Network error while contacting Datagrunt Studio.", "error");
+  });
+
   // Scroll rationalization results cleanly to the top of the pane once swapped.
   document.addEventListener("htmx:afterSwap", (evt) => {
     const target = evt.detail && evt.detail.target;
@@ -224,9 +244,103 @@
     }
   }
 
+  function isNotebooksPath(path) {
+    return typeof path === "string" && (path.includes("/workspace/notebooks") || path.includes("/notebooks-control/"));
+  }
+
+  function isNotebooksRequest(evt) {
+    const detail = evt && evt.detail;
+    if (!detail) return false;
+    const reqPath = detail.requestConfig && detail.requestConfig.path;
+    if (isNotebooksPath(reqPath)) return true;
+    const elt = detail.elt;
+    if (!elt || typeof elt.getAttribute !== "function") return false;
+    return (
+      isNotebooksPath(elt.getAttribute("hx-get")) ||
+      isNotebooksPath(elt.getAttribute("hx-post")) ||
+      isNotebooksPath(elt.getAttribute("hx-delete"))
+    );
+  }
+
+  function ensureMarimoLoadingOverlay() {
+    const frame = document.getElementById("marimo-frame");
+    if (!frame) return null;
+    const existing = document.getElementById("marimo-loading-overlay");
+    if (existing) return existing;
+
+    const parent = frame.parentNode;
+    if (!parent) return null;
+
+    const stage = document.createElement("div");
+    stage.className = "marimo-frame-stage";
+    parent.insertBefore(stage, frame);
+    stage.appendChild(frame);
+
+    const overlay = document.createElement("div");
+    overlay.id = "marimo-loading-overlay";
+    overlay.className = "marimo-loading-overlay";
+    overlay.setAttribute("role", "status");
+    overlay.setAttribute("aria-live", "polite");
+    overlay.hidden = true;
+
+    const spinner = document.createElement("progress");
+    spinner.setAttribute("aria-label", "Loading notebooks");
+    spinner.className = "loading-spinner";
+
+    const text = document.createElement("p");
+    text.id = "marimo-loading-text";
+    text.className = "text-xs font-medium text-ink-secondary";
+    text.textContent = "Starting Marimo notebook server…";
+
+    overlay.appendChild(spinner);
+    overlay.appendChild(text);
+    stage.appendChild(overlay);
+    return overlay;
+  }
+
+  function setNotebooksLoading(visible, message) {
+    const overlay = ensureMarimoLoadingOverlay();
+    if (!overlay) return;
+    if (typeof message === "string" && message) {
+      const text = document.getElementById("marimo-loading-text");
+      if (text) text.textContent = message;
+    }
+    overlay.hidden = !visible;
+  }
+
+  function optimisticallyShowNotebooks() {
+    const main = document.getElementById("workspace-main");
+    const shell = document.getElementById("notebooks-shell");
+    const frame = document.getElementById("marimo-frame");
+    if (!shell) return;
+    if (main) main.hidden = true;
+    shell.hidden = false;
+
+    const nav = document.getElementById("workspace-mode-nav");
+    if (nav) {
+      const activeClasses = ["bg-panel", "text-ink", "shadow-xs", "border", "border-subtle"];
+      const inactiveClasses = ["text-ink-secondary", "hover:text-ink", "border", "border-transparent"];
+      nav.querySelectorAll("button").forEach((btn) => {
+        const isNotebooksBtn = btn.getAttribute("hx-get") === "/workspace/notebooks";
+        btn.classList.remove(...activeClasses, ...inactiveClasses);
+        btn.classList.add(...(isNotebooksBtn ? activeClasses : inactiveClasses));
+      });
+    }
+
+    if (!frame || !frame.dataset.loadedUrl) {
+      setNotebooksLoading(true, "Starting Marimo notebook server…");
+    }
+  }
+
   const marimoFrameInit = document.getElementById("marimo-frame");
   if (marimoFrameInit) {
-    marimoFrameInit.addEventListener("load", () => attachMarimoFrameInterceptors(marimoFrameInit));
+    if (!marimoFrameInit.getAttribute("src")) {
+      ensureMarimoLoadingOverlay();
+    }
+    marimoFrameInit.addEventListener("load", () => {
+      attachMarimoFrameInterceptors(marimoFrameInit);
+      setNotebooksLoading(false);
+    });
   }
 
   function showNotebooksShell(url, forceReload, navigate, filename) {
@@ -253,13 +367,18 @@
     if (frame && shouldLoad) {
       frame.dataset.loadedUrl = targetUrl;
       syncMarimoHeader(targetUrl, filename || "");
+      setNotebooksLoading(true, "Loading Marimo notebook…");
       frame.setAttribute("src", targetUrl);
     } else if (frame && frame.dataset.loadedUrl) {
       syncMarimoHeader(frame.dataset.loadedUrl, "");
+      setNotebooksLoading(false);
+    } else {
+      setNotebooksLoading(false);
     }
   }
 
   function hideNotebooksShell() {
+    setNotebooksLoading(false);
     const main = document.getElementById("workspace-main");
     const shell = document.getElementById("notebooks-shell");
     if (shell) shell.hidden = true;
@@ -285,6 +404,8 @@
   document.addEventListener("click", (evt) => {
     if (evt.target.closest('[hx-get="/workspace/tabular"], [hx-get="/workspace/pdf"], [hx-post="/session/reset"]')) {
       hideNotebooksShell();
+    } else if (evt.target.closest('[hx-get="/workspace/notebooks"], [hx-post="/notebooks-control/open-sql"]')) {
+      optimisticallyShowNotebooks();
     }
     const btn = evt.target.closest("[data-action]");
     if (!btn) return;
@@ -804,6 +925,154 @@
       closeAutocomplete();
     }
   });
+
+  // Sequential 8 MiB chunked uploads for the dataset import modal (zero inner HTML property access).
+  const DEFAULT_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+  function showImportErrorBanner(message) {
+    const body = document.getElementById("import-dialog-body");
+    if (!body || !message) return;
+    const existing = body.querySelector("[data-upload-error]");
+    if (existing) existing.remove();
+    const banner = document.createElement("div");
+    banner.setAttribute("role", "alert");
+    banner.setAttribute("data-upload-error", "true");
+    banner.className =
+      "mb-3 px-3 py-2 rounded-md border border-red-500/40 bg-panel text-xs text-danger";
+    banner.textContent = message;
+    body.prepend(banner);
+  }
+
+  async function readJSONErrorMessage(resp, fallback) {
+    try {
+      const data = await resp.json();
+      if (data && typeof data.error === "string" && data.error) {
+        return data.error;
+      }
+    } catch (_) {
+      return fallback;
+    }
+    return fallback;
+  }
+
+  async function uploadFileInChunks(file, token, spinner) {
+    const initResp = await fetch("/datasets/upload/init", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": token,
+      },
+      body: JSON.stringify({ filename: file.name, size: file.size }),
+    });
+    if (!initResp.ok) {
+      throw new Error(
+        await readJSONErrorMessage(initResp, "Upload init failed (HTTP " + initResp.status + ").")
+      );
+    }
+    const initData = await initResp.json();
+    const uploadId = initData && initData.upload_id;
+    const chunkSize =
+      initData && initData.chunk_size > 0 ? initData.chunk_size : DEFAULT_UPLOAD_CHUNK_BYTES;
+    if (!uploadId) {
+      throw new Error("Server did not return an upload ID.");
+    }
+
+    const totalMiB = (file.size / (1024 * 1024)).toFixed(1);
+    let offset = 0;
+    while (offset < file.size) {
+      const end = Math.min(offset + chunkSize, file.size);
+      if (spinner) {
+        const doneMiB = (end / (1024 * 1024)).toFixed(1);
+        spinner.textContent = "Uploading " + file.name + " (" + doneMiB + " / " + totalMiB + " MiB)…";
+      }
+      const chunkResp = await fetch("/datasets/upload/" + encodeURIComponent(uploadId) + "/chunk", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Chunk-Offset": String(offset),
+          "X-CSRF-Token": token,
+        },
+        body: file.slice(offset, end),
+      });
+      if (!chunkResp.ok) {
+        throw new Error(
+          await readJSONErrorMessage(chunkResp, "Chunk upload failed (HTTP " + chunkResp.status + ").")
+        );
+      }
+      offset = end;
+    }
+    return uploadId;
+  }
+
+  document.addEventListener(
+    "change",
+    async (evt) => {
+      const input = evt.target;
+      if (!input || !input.matches || !input.matches('#import-dialog input[type="file"][name="files"]')) {
+        return;
+      }
+      if (!input.files || input.files.length === 0) return;
+
+      evt.preventDefault();
+      evt.stopImmediatePropagation();
+
+      const files = Array.from(input.files);
+      const token = csrfMeta ? csrfMeta.content : "";
+      const form = input.closest("form");
+      const spinner = document.getElementById("stage-spinner");
+      const origSpinnerText = spinner ? spinner.textContent : "";
+      let swappedServerHTML = false;
+
+      if (form) form.classList.add("htmx-request");
+      input.disabled = true;
+
+      try {
+        const uploadIds = [];
+        for (const file of files) {
+          const id = await uploadFileInChunks(file, token, spinner);
+          uploadIds.push(id);
+        }
+        if (spinner) {
+          spinner.textContent = "Analyzing file schema with Datagrunt…";
+        }
+        const completeResp = await fetch("/datasets/upload/complete", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": token,
+          },
+          body: JSON.stringify({ upload_ids: uploadIds }),
+        });
+        const ct = completeResp.headers.get("Content-Type") || "";
+        const html = await completeResp.text();
+        if (completeResp.ok) {
+          htmx.swap("#import-dialog-body", html, { swapStyle: "innerHTML" });
+          swappedServerHTML = true;
+        } else if (ct.includes("text/html")) {
+          htmx.swap("#import-dialog-body", html, { swapStyle: "innerHTML" });
+          swappedServerHTML = true;
+          showToast("Upload validation failed.", "error");
+        } else {
+          throw new Error("Upload completion failed (HTTP " + completeResp.status + ").");
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : "Upload failed.";
+        showToast(msg, "error");
+        if (!swappedServerHTML) {
+          showImportErrorBanner(msg);
+        }
+      } finally {
+        if (spinner) spinner.textContent = origSpinnerText;
+        if (form) form.classList.remove("htmx-request");
+        input.disabled = false;
+        input.value = "";
+      }
+    },
+    true
+  );
 
   // Drag-and-drop highlight on import dropzone.
   document.addEventListener("dragover", (evt) => {

@@ -48,17 +48,27 @@ func SanitizeFilename(raw string) string {
 	return cleaned
 }
 
+// ValidateUploadExtension checks that the sanitized filename uses an allowed tabular extension.
+func ValidateUploadExtension(filename string) error {
+	clean := SanitizeFilename(filename)
+	ext := strings.ToLower(filepath.Ext(clean))
+	if !allowedExtensions[ext] {
+		return fmt.Errorf("unsupported file extension %q (allowed: .csv, .tsv, .xlsx, .xls, .parquet)", ext)
+	}
+	return nil
+}
+
 // ValidateUpload verifies extension allow-list and content magic bytes.
 //
 // TODO(security): Antivirus/malware scanning and active-content CDR are omitted for
 // single-user local loopback uploads; add a sandboxed scanner if multi-user uploads
 // are introduced.
 func ValidateUpload(filename string, head []byte) error {
+	if err := ValidateUploadExtension(filename); err != nil {
+		return err
+	}
 	clean := SanitizeFilename(filename)
 	ext := strings.ToLower(filepath.Ext(clean))
-	if !allowedExtensions[ext] {
-		return fmt.Errorf("unsupported file extension %q (allowed: .csv, .tsv, .xlsx, .xls, .parquet)", ext)
-	}
 	if len(head) == 0 {
 		return fmt.Errorf("file %q is empty", clean)
 	}

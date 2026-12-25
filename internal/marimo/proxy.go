@@ -8,6 +8,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"time"
 )
 
 func basicAuthHeader(token string) string {
@@ -28,6 +29,14 @@ func newReverseProxy(target *url.URL, token string, trustHTTPSProxy bool, logger
 	authHeader := basicAuthHeader(token)
 
 	return &httputil.ReverseProxy{
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     90 * time.Second,
+			DisableCompression:  true,
+		},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			// Preserve public Host so marimo validates Origin against the browser-facing Host on WebSocket upgrades.

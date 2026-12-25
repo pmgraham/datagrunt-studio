@@ -73,6 +73,42 @@ func (s *Server) syncNotebooksBestEffort(ctx context.Context) []worker.SyncedDat
 	return resp.Datasets
 }
 
+func (s *Server) startMarimoAsync(ctx context.Context) (<-chan error, context.CancelFunc) {
+	startCtx, cancel := context.WithTimeout(ctx, s.marimoStartupTimeout())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.marimo.EnsureStarted(startCtx)
+	}()
+	return errCh, cancel
+}
+
+// PrewarmNotebooks best-effort syncs datasets to parquet and seeds the welcome
+// notebook in a single bounded background goroutine when marimo is available.
+func (s *Server) PrewarmNotebooks(ctx context.Context) {
+	if !s.marimoAvailable() {
+		return
+	}
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return
+	}
+	timeout := s.cfg.IngestTimeout
+	if timeout <= 0 {
+		timeout = config.DefaultIngestTimeout
+	}
+	go func() {
+		warmCtx, cancel := context.WithTimeout(parentCtx, timeout)
+		defer cancel()
+		synced := s.syncNotebooksBestEffort(warmCtx)
+		if err := s.seedWelcomeNotebookIfEmpty(synced); err != nil {
+			s.logger.Warn("could not pre-seed welcome notebook", "err", err)
+		}
+	}()
+}
+
 func (s *Server) syncNotebooksIfEnabled(ctx context.Context) {
 	if !s.marimoAvailable() {
 		return
@@ -274,15 +310,16 @@ func (s *Server) handleWorkspaceNotebooks(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	startErrCh, cancelStart := s.startMarimoAsync(r.Context())
+	defer cancelStart()
+
 	synced := s.syncNotebooksBestEffort(r.Context())
 	if err := s.seedWelcomeNotebookIfEmpty(synced); err != nil {
 		s.logger.Warn("could not seed welcome notebook", "err", err)
 	}
 	nbVM := s.buildNotebooksVM("", synced)
 
-	startCtx, cancel := context.WithTimeout(r.Context(), s.marimoStartupTimeout())
-	defer cancel()
-	if err := s.marimo.EnsureStarted(startCtx); err != nil {
+	if err := <-startErrCh; err != nil {
 		s.logger.Error("failed starting marimo sidecar", "err", err)
 		s.setToastTrigger(w, "Notebook server failed to start", "error", nil)
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -366,6 +403,15 @@ func (s *Server) handleCreateNotebook(w http.ResponseWriter, r *http.Request) {
 
 	_ = r.ParseForm()
 	filename := sanitizeNewNotebookName(r.FormValue("name"))
+
+	startErrCh, cancelStart := s.startMarimoAsync(r.Context())
+	defer func() {
+		cancelStart()
+		if startErrCh != nil {
+			<-startErrCh
+		}
+	}()
+
 	synced := s.syncNotebooksBestEffort(r.Context())
 
 	dir, err := s.ensureNotebooksDir()
@@ -388,10 +434,10 @@ func (s *Server) handleCreateNotebook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	startCtx, cancel := context.WithTimeout(r.Context(), s.marimoStartupTimeout())
-	defer cancel()
-	if err := s.marimo.EnsureStarted(startCtx); err != nil {
-		s.logger.Error("failed starting marimo sidecar", "err", err)
+	marimoErr := <-startErrCh
+	startErrCh = nil
+	if marimoErr != nil {
+		s.logger.Error("failed starting marimo sidecar", "err", marimoErr)
 		s.setToastTrigger(w, "Notebook created, but notebook server failed to start", "error", nil)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -498,6 +544,15 @@ func (s *Server) handleOpenSQLInMarimo(w http.ResponseWriter, r *http.Request) {
 
 	_ = r.ParseForm()
 	sqlText := r.FormValue("sql")
+
+	startErrCh, cancelStart := s.startMarimoAsync(r.Context())
+	defer func() {
+		cancelStart()
+		if startErrCh != nil {
+			<-startErrCh
+		}
+	}()
+
 	synced := s.syncNotebooksBestEffort(r.Context())
 
 	dir, err := s.ensureNotebooksDir()
@@ -517,10 +572,10 @@ func (s *Server) handleOpenSQLInMarimo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	startCtx, cancel := context.WithTimeout(r.Context(), s.marimoStartupTimeout())
-	defer cancel()
-	if err := s.marimo.EnsureStarted(startCtx); err != nil {
-		s.logger.Error("failed starting marimo sidecar", "err", err)
+	marimoErr := <-startErrCh
+	startErrCh = nil
+	if marimoErr != nil {
+		s.logger.Error("failed starting marimo sidecar", "err", marimoErr)
 		s.setToastTrigger(w, "Notebook created, but notebook server failed to start", "error", nil)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

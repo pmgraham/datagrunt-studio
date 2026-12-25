@@ -68,7 +68,7 @@ func HeadersMiddleware(next http.Handler) http.Handler {
 			h.Set("Referrer-Policy", "same-origin")
 			h.Set("Permissions-Policy", "camera=(), geolocation=()")
 			if strings.HasPrefix(r.URL.Path, "/notebooks/assets/") {
-				h.Set("Cache-Control", "public, max-age=3600")
+				h.Set("Cache-Control", "public, max-age=31536000, immutable")
 			} else {
 				h.Set("Cache-Control", "no-store")
 			}

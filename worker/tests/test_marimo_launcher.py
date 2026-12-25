@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -197,3 +199,72 @@ def test_valid_invocation_stdin_token_port_file_and_flags(
     assert "--no-sandbox" in cmd
     origins = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--allow-origins"]
     assert origins == ["http://127.0.0.1:8080", "http://localhost:8080"]
+
+
+def test_write_port_file_writes_atomically_with_0600(tmp_path: Path) -> None:
+    from studio_worker.config import write_port_file
+
+    port_file = tmp_path / "worker.port"
+    write_port_file(port_file, 8123)
+    assert port_file.read_text(encoding="utf-8") == "8123\n"
+    assert stat.S_IMODE(port_file.stat().st_mode) == 0o600
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    write_port_file(port_file, 8124)
+    assert port_file.read_text(encoding="utf-8") == "8124\n"
+    assert stat.S_IMODE(port_file.stat().st_mode) == 0o600
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("bad_port", [0, 70000])
+def test_write_port_file_rejects_out_of_range_port(tmp_path: Path, bad_port: int) -> None:
+    from studio_worker.config import write_port_file
+
+    port_file = tmp_path / "worker.port"
+    with pytest.raises(ValueError):
+        write_port_file(port_file, bad_port)
+    assert not port_file.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_write_port_file_replaces_symlink_without_clobbering_target(tmp_path: Path) -> None:
+    from studio_worker.config import write_port_file
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("original", encoding="utf-8")
+    link_port = tmp_path / "linked.port"
+    link_port.symlink_to(victim)
+
+    write_port_file(link_port, 19001)
+    assert not link_port.is_symlink()
+    assert link_port.read_text(encoding="utf-8") == "19001\n"
+    assert stat.S_IMODE(link_port.stat().st_mode) == 0o600
+    assert victim.read_text(encoding="utf-8") == "original"
+
+
+def test_marimo_launcher_import_avoids_heavy_modules() -> None:
+    worker_dir = Path(__file__).resolve().parent.parent
+    forbidden = {
+        "studio_worker.__main__",
+        "studio_worker.main",
+        "fastapi",
+        "uvicorn",
+        "duckdb",
+        "datagrunt",
+    }
+    script = (
+        "import json, sys; "
+        "import studio_worker.marimo_launcher; "
+        f"forbidden = {sorted(forbidden)!r}; "
+        "print(json.dumps(sorted(m for m in forbidden if m in sys.modules)))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=worker_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    loaded = json.loads(proc.stdout.strip())
+    assert loaded == [], f"Unexpected heavy modules loaded: {loaded}"
